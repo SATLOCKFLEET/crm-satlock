@@ -596,6 +596,9 @@ tbody tr:hover{background:var(--surface2)}
 #fac-root .badge-enviada   { background:var(--fac-info-bg);    color:var(--fac-info);    border:1px solid #85B7EB; }
 #fac-root .badge-facturada  { background:var(--fac-success-bg); color:var(--fac-success); border:1px solid #9FE1CB; }
 #fac-root .badge-completada { background:#E8EEF8; color:#19428C; border:1px solid #B5D4F4; }
+#fac-root .badge-pausada    { background:#EFEAFB; color:#53409B; border:1px solid #C9B9F0; }
+#fac-root .badge-cancelada  { background:#FCEBEB; color:#A32D2D; border:1px solid #F5BABA; }
+#fac-root .badge-rechazada  { background:#FCEBEB; color:#A32D2D; border:1px solid #F5BABA; }
 #fac-root .badge-rechazada { background:var(--fac-danger-bg);  color:var(--fac-danger);  border:1px solid #F09595; }
 
 /* ─── METRICS ─────────────────────────────────────────── */
@@ -7899,6 +7902,16 @@ async function guardarSolicitud() {
         .eq('solicitud_id', consec);
       if (ordLeeErr) throw ordLeeErr;
 
+      const suspendidas = (ordenesPrevias || [])
+        .filter(o => ['Retenida','Pausada','Anulada'].includes(o.estado));
+      if (suspendidas.length > 0) {
+        showAlert('danger',
+          `La solicitud ${consec} tiene ${suspendidas.length} orden(es) pausadas, anuladas o retenidas. ` +
+          `Editarla las borraría y volvería a programarlas. ` +
+          `Primero reactive la facturación desde Facturación → Autorizaciones.`);
+        return;
+      }
+
       const yaFacturadas     = (ordenesPrevias || []).filter(o => o.estado === 'Facturada');
       const fechasFacturadas = new Set(yaFacturadas.map(o => String(o.fecha_factura).slice(0,10)));
       const idsFacturados    = new Set(yaFacturadas.map(o => o.id));
@@ -8649,6 +8662,12 @@ function renderHistorial(data) {
           style="font-size:11px;padding:3px 9px;">
           Eliminar
         </button>` : ''}
+        ${(facPuedeSuspender() && !['Pendiente','Cancelada'].includes(s.estado)) ? `
+        <button class="btn-add-sm" onclick="facAbrirModalSuspension('${s.consecutivo}')"
+          title="Pausar o cancelar la facturación futura de esta solicitud"
+          style="font-size:11px;padding:3px 9px;">
+          ⏸ Pausar / cancelar
+        </button>` : ''}
       </td>
     </tr>
   `).join('');
@@ -8916,9 +8935,12 @@ async function editarDesdeModal() {
   const s = solicitudes.find(x => x.consecutivo === consecutivo);
   if (!s) return;
 
-  // Solo se puede editar si no está Facturada
-  if (s.estado === 'Facturada') {
-    showAlert('danger', 'No se puede editar una solicitud ya facturada.');
+  // Una solicitud con la facturación suspendida no se edita: la edición
+  // reprograma las órdenes y revivirían las que se acababan de apagar.
+  if (['Pausada','Cancelada'].includes(s.estado)) {
+    showAlert('danger',
+      `La solicitud ${consecutivo} está ${s.estado.toLowerCase()}. ` +
+      `Para modificarla, reactive primero la facturación desde Facturación → Autorizaciones.`);
     return;
   }
 
@@ -10025,6 +10047,8 @@ function inicializarModuloFacturacion(){
           <option value="Facturada ">Facturada (mes)</option>
           <option value="Completada">Completada</option>
           <option value="Rechazada">Rechazada</option>
+          <option value="Pausada">Pausada</option>
+          <option value="Cancelada">Cancelada</option>
         </select>
         <select id="filtroLinea" onchange="filtrarHistorial()" style="padding:7px 11px;font-size:13px;border:1px solid var(--border);border-radius:8px;font-family:inherit;">
           <option value="">Todas las líneas</option>
@@ -10158,6 +10182,48 @@ let pfac_fechaSeleccionada = pfac_hoyISO;
 let pfac_filtroModalidad   = 'Todos';
 let pfac_ordenes           = [];
 let pfac__ordenPendienteFactura = null;
+
+/* ── Estados de orden que NO se facturan ──────────────────────────────────
+   Omitida  = salto puntual de un mes (decisión de facturación)
+   Retenida = hay una pausa/cancelación esperando autorización
+   Pausada  = suspensión temporal aprobada
+   Anulada  = cancelación definitiva aprobada                              */
+const PFAC_ESTADOS_INACTIVOS = ['Omitida','Retenida','Pausada','Anulada'];
+function pfacEsInactiva(estado) { return PFAC_ESTADOS_INACTIVOS.indexOf(estado) !== -1; }
+
+/* Quién autoriza una pausa o cancelación. Para sumar a alguien, basta
+   agregar su correo a esta lista. */
+const FAC_AUTORIZADORES = ['yezid.bautista@satlock.com'];
+
+/* Quién puede PEDIRLA (la ejecuta el autorizador, no ellos). */
+const FAC_ROLES_SUSPENDER = ['facturacion','contabilidad','jefe_fleet','gerencia','alta_gerencia'];
+
+/* Destinatarios del aviso, los mismos del correo de solicitud de facturación */
+const FAC_CORREO_FACTURACION = 'Tatiana.mora@satlock.com, jackeline.varela@satlock.com, michel.villada@satlock.com, yesenia.gaez@satlock.com';
+
+function facPuedeAutorizar() {
+  const correo = String(USER?.email || '').trim().toLowerCase();
+  return FAC_AUTORIZADORES.map(c => c.toLowerCase()).indexOf(correo) !== -1;
+}
+function facPuedeSuspender() {
+  return facPuedeAutorizar() || FAC_ROLES_SUSPENDER.indexOf(PERFIL?.rol) !== -1;
+}
+
+/* Paleta única de estados de orden, usada por la agenda y por el buscador */
+const PFAC_ESTILO_ESTADO = {
+  Pendiente: { borde:'#FF5E34', bg:'#FDF6E3', fg:'#7A5A0F', bd:'#E8D080', texto:'Pendiente' },
+  Facturada: { borde:'#1B7A4A', bg:'#E1F5EE', fg:'#1B7A4A', bd:'#9FE1CB', texto:'✓ Facturada' },
+  Omitida:   { borde:'#DDE3EE', bg:'#F4F6FA', fg:'#6B7A99', bd:'#DDE3EE', texto:'Omitida' },
+  Retenida:  { borde:'#E8A020', bg:'#FDF1E3', fg:'#A35C00', bd:'#F0C48A', texto:'⏳ Retenida — esperando autorización' },
+  Pausada:   { borde:'#8A6FD1', bg:'#EFEAFB', fg:'#53409B', bd:'#C9B9F0', texto:'⏸ Pausada' },
+  Anulada:   { borde:'#A32D2D', bg:'#FCEBEB', fg:'#A32D2D', bd:'#F5BABA', texto:'⛔ Anulada' },
+};
+function pfacEstiloEstado(e) { return PFAC_ESTILO_ESTADO[e] || PFAC_ESTILO_ESTADO.Pendiente; }
+function pfacBadgeEstado(o) {
+  const st  = pfacEstiloEstado(o.estado);
+  const txt = o.estado === 'Facturada' ? `✓ Factura ${o.num_factura || '—'}` : st.texto;
+  return `<span style="font-size:11px;font-weight:700;background:${st.bg};color:${st.fg};padding:3px 10px;border-radius:12px;border:1px solid ${st.bd};">${txt}</span>`;
+}
 /* ═══════════════════════════════════════════════════════
    CALENDARIO
    ═══════════════════════════════════════════════════════ */
@@ -10167,7 +10233,7 @@ const pfac_DIAS  = ['D','L','M','X','J','V','S'];
 function pfac_estadoDias(year, month) {
   // Devuelve mapa día → 'pendiente' | 'facturada' | 'mixta'
   const mesStr = `${year}-${String(month+1).padStart(2,'0')}`;
-  const delMes = pfac_ordenes.filter(o => o.fecha_factura && o.fecha_factura.startsWith(mesStr) && o.estado !== 'Omitida');
+  const delMes = pfac_ordenes.filter(o => o.fecha_factura && o.fecha_factura.startsWith(mesStr) && !pfacEsInactiva(o.estado));
   const mapa = {};
   delMes.forEach(o => {
     const d = parseInt(o.fecha_factura.split('-')[2]);
@@ -10181,7 +10247,7 @@ function pfac_estadoDias(year, month) {
 function pfac_diasConOrdenes(year, month) {
   return new Set(
     pfac_ordenes
-      .filter(o => o.estado !== 'Omitida')
+      .filter(o => !pfacEsInactiva(o.estado))
       .map(o => o.fecha_factura)
       .filter(f => f.startsWith(`${year}-${String(month+1).padStart(2,'0')}`))
       .map(f => parseInt(f.split('-')[2]))
@@ -10427,25 +10493,30 @@ function pfac_renderOrdenesDia(iso) {
     </button>`;
 
     // Estado y acciones
-    let estadoBadge = '';
+    const estadoBadge = pfacBadgeEstado(o);
     let acciones = '';
     if (o.estado === 'Pendiente') {
-      estadoBadge = `<span style="font-size:11px;font-weight:700;background:#FDF6E3;color:#7A5A0F;padding:3px 10px;border-radius:12px;border:1px solid #E8D080;">Pendiente</span>`;
       acciones = `
         <button class="pfac-btn-sm pfac-btn-facturar" onclick="pfac_marcarFacturada('${o.id}')">✓ Marcar facturada</button>
-        <button class="pfac-btn-sm pfac-btn-omitir"   onclick="pfac_marcarOmitida('${o.id}')">Omitir</button>`;
+        <button class="pfac-btn-sm pfac-btn-omitir"   onclick="pfac_marcarOmitida('${o.id}')">Omitir</button>
+        ${facPuedeSuspender() ? `<button class="pfac-btn-sm pfac-btn-omitir" title="Pausar o cancelar la facturación futura de la solicitud ${o.solicitud_id}" onclick="facAbrirModalSuspension('${o.solicitud_id}')">⏸ Pausar / cancelar</button>` : ''}`;
     } else if (o.estado === 'Facturada') {
-      estadoBadge = `<span style="font-size:11px;font-weight:700;background:#E1F5EE;color:#1B7A4A;padding:3px 10px;border-radius:12px;border:1px solid #9FE1CB;">✓ Factura ${o.num_factura || '—'}</span>`;
       acciones = `<button class="pfac-btn-sm pfac-btn-deshacer" onclick="pfac_deshacerEstado('${o.id}')">↩ Deshacer</button>`;
-    } else {
-      estadoBadge = `<span style="font-size:11px;font-weight:700;background:#F4F6FA;color:#6B7A99;padding:3px 10px;border-radius:12px;border:1px solid #DDE3EE;">Omitida</span>`;
+    } else if (o.estado === 'Omitida') {
       acciones = `<button class="pfac-btn-sm pfac-btn-deshacer" onclick="pfac_deshacerEstado('${o.id}')">↩ Reactivar</button>`;
+    } else if (o.estado === 'Retenida') {
+      // No se factura mientras se decide. Solo el autorizador tiene algo que hacer aquí.
+      acciones = facPuedeAutorizar()
+        ? `<button class="pfac-btn-sm pfac-btn-facturar" onclick="pfac_portalTab('autorizaciones')">Ir a autorizar</button>`
+        : `<span style="font-size:11px;color:#A35C00;">Esperando autorización de ${FAC_AUTORIZADORES[0]}</span>`;
+    } else if (o.estado === 'Pausada' || o.estado === 'Anulada') {
+      acciones = `<button class="pfac-btn-sm pfac-btn-deshacer" onclick="pfac_portalTab('autorizaciones')">Ver suspensión</button>`;
     }
 
-    const borderColor = o.estado === 'Facturada' ? '#1B7A4A' : o.estado === 'Omitida' ? '#DDE3EE' : '#FF5E34';
+    const borderColor = pfacEstiloEstado(o.estado).borde;
 
     return `
-      <div style="background:white;border:1px solid #DDE3EE;border-left:4px solid ${borderColor};border-radius:10px;padding:16px 20px;margin-bottom:12px;box-shadow:0 1px 4px rgba(25,66,140,.08);${o.estado==='Omitida'?'opacity:.65':''}">
+      <div style="background:white;border:1px solid #DDE3EE;border-left:4px solid ${borderColor};border-radius:10px;padding:16px 20px;margin-bottom:12px;box-shadow:0 1px 4px rgba(25,66,140,.08);${pfacEsInactiva(o.estado)?'opacity:.65':''}">
         ${ensambleAlert}
         <div style="display:grid;grid-template-columns:1fr auto;gap:12px;align-items:start;">
           <div>
@@ -10553,7 +10624,7 @@ function pfac_buscarOrdenes(query) {
 
     porFecha[fecha].forEach(o => {
       const safeId   = o.id.replace(/[^a-z0-9]/gi,'-');
-      const borderColor = o.estado === 'Facturada' ? '#1B7A4A' : o.estado === 'Omitida' ? '#DDE3EE' : '#FF5E34';
+      const borderColor = pfacEstiloEstado(o.estado).borde;
 
       // Reusar helpers de tarjeta
       const tagCuota = `<span style="font-size:11px;font-weight:700;background:#E8EEF8;color:#19428C;padding:3px 10px;border-radius:12px;">Cuota ${o.cuota_num}${o.cuotas_total&&o.modalidad!=='Recurrente'?'/'+o.cuotas_total:''}</span>`;
@@ -10563,11 +10634,7 @@ function pfac_buscarOrdenes(query) {
         ? `<span style="font-size:11px;font-weight:700;background:#FDF6E3;color:#7A5A0F;padding:3px 10px;border-radius:12px;">Comodato</span>`
         : `<span style="font-size:11px;font-weight:700;background:#E8EEF8;color:#19428C;padding:3px 10px;border-radius:12px;">Venta Única</span>`;
 
-      const estadoBadge = o.estado==='Facturada'
-        ? `<span style="font-size:11px;font-weight:700;background:#E1F5EE;color:#1B7A4A;padding:3px 10px;border-radius:12px;border:1px solid #9FE1CB;">✓ Factura ${o.num_factura||'—'}</span>`
-        : o.estado==='Omitida'
-        ? `<span style="font-size:11px;font-weight:700;background:#F4F6FA;color:#6B7A99;padding:3px 10px;border-radius:12px;border:1px solid #DDE3EE;">Omitida</span>`
-        : `<span style="font-size:11px;font-weight:700;background:#FDF6E3;color:#7A5A0F;padding:3px 10px;border-radius:12px;border:1px solid #E8D080;">Pendiente</span>`;
+      const estadoBadge = pfacBadgeEstado(o);
 
       const obsHTML = o.observaciones ? `<div style="margin-top:4px;padding:5px 8px;background:#FDF6E3;border-radius:5px;font-size:11px;color:#7A5A0F;border-left:3px solid #E8A020;"><strong>Obs:</strong> ${o.observaciones}</div>` : '';
       const ensambleAlert = o.req_ensamble ? `<div style="background:#E6F1FB;border:1px solid #B5D4F4;border-radius:6px;padding:5px 10px;margin-bottom:6px;text-align:center;font-size:11px;font-weight:600;color:#185FA5;">🔧 Comodato con traslado de bodega</div>` : '';
@@ -10933,16 +11000,25 @@ async function pfac_confirmarNumFactura() {
 
     // Verificar si todas las cuotas están cerradas → Completada
     const ordensDeSolicitud = pfac_ordenes.filter(x => x.solicitud_id === o.solicitud_id);
-    const todasCerradas = ordensDeSolicitud.every(x => x.estado === 'Facturada' || x.estado === 'Omitida' || x.id === o.id);
+    const todasCerradas = ordensDeSolicitud.every(x => x.estado === 'Facturada' || pfacEsInactiva(x.estado) || x.id === o.id);
     const estadoFinal = todasCerradas ? 'Completada' : estadoNuevo;
 
-    await sb.from('solicitudes_facturacion')
-      .update({ estado: estadoFinal })
-      .eq('consecutivo', o.solicitud_id);
+    // Una solicitud Pausada o Cancelada puede tener todavía órdenes
+    // anteriores a la fecha de corte que sí se facturan. Marcar una de
+    // esas NO puede revivir la solicitud: el estado de suspensión manda.
+    const { data: solActual } = await sb.from('solicitudes_facturacion')
+      .select('estado').eq('consecutivo', o.solicitud_id).maybeSingle();
+    const estadoProtegido = solActual && ['Pausada','Cancelada'].includes(solActual.estado);
+
+    if (!estadoProtegido) {
+      await sb.from('solicitudes_facturacion')
+        .update({ estado: estadoFinal })
+        .eq('consecutivo', o.solicitud_id);
+    }
 
     // Actualizar en memoria
     const solIdx = solicitudes.findIndex(s => s.consecutivo === o.solicitud_id);
-    if (solIdx > -1) solicitudes[solIdx].estado = estadoFinal;
+    if (solIdx > -1 && !estadoProtegido) solicitudes[solIdx].estado = estadoFinal;
 
     pfac_cerrarModalNumFactura();
     pfac_renderOrdenesDia(pfac_fechaSeleccionada);
@@ -10997,6 +11073,638 @@ async function pfac_deshacerEstado(id) {
   }
 }
 
+/* ═══════════════════════════════════════════════════════════════════════
+   PAUSA Y CANCELACIÓN DE FACTURACIÓN RECURRENTE
+   ───────────────────────────────────────────────────────────────────────
+   Por qué existe: antes no había forma de parar una recurrencia. Un
+   Recurrente deja 36 órdenes sembradas y un Comodato todas las de su
+   plazo; la única salida era editar la solicitud (que borra y regenera
+   órdenes, sin dejar rastro del motivo) o ir omitiendo mes por mes.
+
+   Cómo funciona: quien maneja facturación SOLICITA. Las órdenes futuras
+   pasan a 'Retenida' en ese mismo momento, porque si el cliente cancela
+   el 17 y la factura es el 18 no se puede esperar a una aprobación.
+   El autorizador aprueba (→ 'Pausada' / 'Anulada') o rechaza (→ vuelven
+   a 'Pendiente', como si nada hubiera pasado).
+
+   Lo que nunca se toca: una orden ya 'Facturada'. Es el registro de una
+   factura emitida en SIESA.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+let facSuspensiones = [];
+
+const SuspensionesService = {
+
+  /* Órdenes que la suspensión alcanzaría: pendientes, de ese consecutivo,
+     con fecha de factura dentro del rango pedido. */
+  async ordenesAlcanzadas(consecutivo, desde, hasta) {
+    let q = sb.from('ordenes_programadas')
+      .select('id, fecha_factura, total, cantidad, valor_unitario, moneda')
+      .eq('solicitud_id', consecutivo)
+      .eq('estado', 'Pendiente')
+      .gte('fecha_factura', desde);
+    if (hasta) q = q.lte('fecha_factura', hasta);
+    const { data, error } = await q.order('fecha_factura', { ascending: true });
+    if (error) throw error;
+    return data || [];
+  },
+
+  _total(ordenes) {
+    return ordenes.reduce((a, o) =>
+      a + (parseFloat(o.total) || (o.cantidad * o.valor_unitario) || 0), 0);
+  },
+
+  _marcarEnMemoria(ids, estado) {
+    const set = new Set(ids);
+    (pfac_ordenes || []).forEach(o => { if (set.has(o.id)) o.estado = estado; });
+  },
+
+  /* ── Solicitar ───────────────────────────────────────────────────────── */
+  async crear({ consecutivo, empresa, nit, tipo, motivo, desde, hasta }) {
+    const ordenes = await this.ordenesAlcanzadas(
+      consecutivo, desde, tipo === 'Pausa' ? hasta : null);
+
+    if (ordenes.length === 0) {
+      return { ok:false, motivo:'No hay órdenes pendientes desde esa fecha. Si ya se facturaron, no hay nada que suspender.' };
+    }
+
+    const ids   = ordenes.map(o => o.id);
+    const total = this._total(ordenes);
+
+    const { data: fila, error: errIns } = await sb
+      .from('facturacion_suspensiones')
+      .insert({
+        consecutivo, empresa, nit, tipo, motivo,
+        desde_fecha:       desde,
+        hasta_fecha:       tipo === 'Pausa' ? (hasta || null) : null,
+        estado:            'Pendiente',
+        ordenes_afectadas: ids,
+        total_retenido:    total,
+        solicitado_por:    PERFIL?.nombre || USER?.email || '',
+        solicitado_por_id: USER?.id || null,
+      })
+      .select()
+      .single();
+
+    if (errIns) {
+      const msg = String(errIns.message || '');
+      if (msg.includes('idx_fsusp_una_pendiente')) {
+        return { ok:false, motivo:`La solicitud ${consecutivo} ya tiene una pausa o cancelación esperando autorización.` };
+      }
+      return { ok:false, motivo: msg };
+    }
+
+    // Retener. Si esto falla, la fila queda huérfana y mentiría: se borra.
+    const { error: errUpd } = await sb.from('ordenes_programadas')
+      .update({ estado: 'Retenida' }).in('id', ids);
+    if (errUpd) {
+      await sb.from('facturacion_suspensiones').delete().eq('id', fila.id);
+      return { ok:false, motivo:`No se pudieron retener las órdenes (${errUpd.message}). No quedó nada registrado.` };
+    }
+
+    this._marcarEnMemoria(ids, 'Retenida');
+    await facCargarSuspensiones();
+    this._notificar(fila, 'solicitada');
+    return { ok:true, fila, cantidad: ids.length, total };
+  },
+
+  /* ── Aprobar ─────────────────────────────────────────────────────────── */
+  async aprobar(id, comentario) {
+    if (!facPuedeAutorizar()) return { ok:false, motivo:'Su perfil no autoriza suspensiones de facturación.' };
+    const f = facSuspensiones.find(x => x.id === id);
+    if (!f) return { ok:false, motivo:'Suspensión no encontrada.' };
+    if (f.estado !== 'Pendiente') return { ok:false, motivo:`Esta suspensión ya está ${f.estado}.` };
+
+    const ids          = f.ordenes_afectadas || [];
+    const estadoOrden  = f.tipo === 'Pausa' ? 'Pausada' : 'Anulada';
+    const estadoSolic  = f.tipo === 'Pausa' ? 'Pausada' : 'Cancelada';
+
+    // El .eq('estado','Retenida') es a propósito: si alguien alcanzó a
+    // facturar una de estas órdenes mientras se decidía, se respeta.
+    const { error: e1 } = await sb.from('ordenes_programadas')
+      .update({ estado: estadoOrden }).in('id', ids).eq('estado', 'Retenida');
+    if (e1) return { ok:false, motivo: e1.message };
+
+    const { error: e2 } = await sb.from('facturacion_suspensiones').update({
+      estado:                  'Aprobada',
+      autorizado_por:          PERFIL?.nombre || USER?.email || '',
+      autorizado_por_id:       USER?.id || null,
+      autorizado_at:           new Date().toISOString(),
+      comentario_autorizacion: comentario || null,
+    }).eq('id', id);
+    if (e2) return { ok:false, motivo: e2.message };
+
+    await sb.from('solicitudes_facturacion')
+      .update({ estado: estadoSolic }).eq('consecutivo', f.consecutivo);
+
+    this._marcarEnMemoria(ids, estadoOrden);
+    const si = solicitudes.findIndex(x => x.consecutivo === f.consecutivo);
+    if (si > -1) solicitudes[si].estado = estadoSolic;
+
+    await facCargarSuspensiones();
+    this._notificar({ ...f, comentario_autorizacion: comentario }, 'aprobada');
+    return { ok:true, estadoOrden };
+  },
+
+  /* ── Rechazar: todo vuelve como estaba ───────────────────────────────── */
+  async rechazar(id, comentario) {
+    if (!facPuedeAutorizar()) return { ok:false, motivo:'Su perfil no autoriza suspensiones de facturación.' };
+    const f = facSuspensiones.find(x => x.id === id);
+    if (!f) return { ok:false, motivo:'Suspensión no encontrada.' };
+    if (f.estado !== 'Pendiente') return { ok:false, motivo:`Esta suspensión ya está ${f.estado}.` };
+
+    const ids = f.ordenes_afectadas || [];
+    const { error: e1 } = await sb.from('ordenes_programadas')
+      .update({ estado: 'Pendiente' }).in('id', ids).eq('estado', 'Retenida');
+    if (e1) return { ok:false, motivo: e1.message };
+
+    const { error: e2 } = await sb.from('facturacion_suspensiones').update({
+      estado:                  'Rechazada',
+      autorizado_por:          PERFIL?.nombre || USER?.email || '',
+      autorizado_por_id:       USER?.id || null,
+      autorizado_at:           new Date().toISOString(),
+      comentario_autorizacion: comentario || null,
+    }).eq('id', id);
+    if (e2) return { ok:false, motivo: e2.message };
+
+    this._marcarEnMemoria(ids, 'Pendiente');
+    await facCargarSuspensiones();
+    this._notificar({ ...f, comentario_autorizacion: comentario }, 'rechazada');
+    return { ok:true };
+  },
+
+  /* ── Reactivar una suspensión ya aprobada ────────────────────────────── */
+  async reactivar(id) {
+    if (!facPuedeAutorizar()) return { ok:false, motivo:'Su perfil no autoriza reactivar facturación.' };
+    const f = facSuspensiones.find(x => x.id === id);
+    if (!f) return { ok:false, motivo:'Suspensión no encontrada.' };
+    if (f.estado !== 'Aprobada') return { ok:false, motivo:'Solo se reactiva una suspensión aprobada.' };
+
+    const ids    = f.ordenes_afectadas || [];
+    const hoyISO = pfacFechaLocal();
+
+    // Los meses que ya pasaron durante la suspensión NO se reviven: esas
+    // facturas no se emitieron y resucitarlas crearía cobros retroactivos.
+    const { data: vivas, error: e0 } = await sb.from('ordenes_programadas')
+      .select('id').in('id', ids).in('estado', ['Pausada','Anulada'])
+      .gte('fecha_factura', hoyISO);
+    if (e0) return { ok:false, motivo: e0.message };
+
+    const idsVivas = (vivas || []).map(o => o.id);
+    if (idsVivas.length === 0) {
+      return { ok:false, motivo:'No queda ninguna orden futura que reactivar. Monte una solicitud nueva.' };
+    }
+
+    const { error: e1 } = await sb.from('ordenes_programadas')
+      .update({ estado: 'Pendiente' }).in('id', idsVivas);
+    if (e1) return { ok:false, motivo: e1.message };
+
+    const { error: e2 } = await sb.from('facturacion_suspensiones').update({
+      estado:                  'Revertida',
+      comentario_autorizacion: `${f.comentario_autorizacion || ''} · Reactivada por ${PERFIL?.nombre || USER?.email || ''} el ${new Date().toLocaleDateString('es-CO')}`.trim(),
+    }).eq('id', id);
+    if (e2) return { ok:false, motivo: e2.message };
+
+    await sb.from('solicitudes_facturacion')
+      .update({ estado: 'Enviada' }).eq('consecutivo', f.consecutivo);
+
+    this._marcarEnMemoria(idsVivas, 'Pendiente');
+    const si = solicitudes.findIndex(x => x.consecutivo === f.consecutivo);
+    if (si > -1) solicitudes[si].estado = 'Enviada';
+
+    await facCargarSuspensiones();
+    this._notificar(f, 'reactivada');
+    return { ok:true, cantidad: idsVivas.length };
+  },
+
+  /* ── Aviso por correo ────────────────────────────────────────────────── */
+  async _notificar(f, evento) {
+    if (typeof enviarCorreoGmail !== 'function' || !gcalToken) return false;
+
+    const esPausa = f.tipo === 'Pausa';
+    const titulos = {
+      solicitada: `${esPausa ? 'Pausa' : 'Cancelación'} de facturación — requiere autorización`,
+      aprobada:   `${esPausa ? 'Pausa' : 'Cancelación'} de facturación AUTORIZADA`,
+      rechazada:  `${esPausa ? 'Pausa' : 'Cancelación'} de facturación RECHAZADA`,
+      reactivada: `Facturación REACTIVADA`,
+    };
+    const colores = { solicitada:'#A35C00', aprobada:'#A32D2D', rechazada:'#1B7A4A', reactivada:'#1B7A4A' };
+
+    const para = evento === 'solicitada'
+      ? FAC_AUTORIZADORES.join(', ')
+      : FAC_CORREO_FACTURACION;
+    const cc = evento === 'solicitada'
+      ? [FAC_CORREO_FACTURACION, USER?.email].filter(Boolean).join(', ')
+      : [FAC_AUTORIZADORES.join(', '), USER?.email].filter(Boolean).join(', ');
+
+    const fil = (k, v) => v
+      ? `<tr><td style="padding:4px 0;color:#666;width:180px;">${k}</td><td style="padding:4px 0;">${v}</td></tr>`
+      : '';
+
+    const cuerpo = `
+      <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;">
+        <div style="background:${colores[evento]};padding:20px 28px;border-radius:8px 8px 0 0;">
+          <h2 style="color:white;margin:0;font-size:18px;">${titulos[evento]}</h2>
+          <p style="color:rgba(255,255,255,.8);margin:4px 0 0;font-size:13px;">Satlock Fleet — Sistema CRM</p>
+        </div>
+        <div style="background:#f8f9fc;padding:20px 28px;border:1px solid #e0e4ef;border-top:none;">
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            ${fil('Solicitud', `<strong style="color:#19428C;">${f.consecutivo}</strong>`)}
+            ${fil('Cliente', f.empresa)}
+            ${fil('NIT', f.nit)}
+            ${fil('Tipo', esPausa ? 'Pausa temporal' : 'Cancelación definitiva')}
+            ${fil('Aplica desde', f.desde_fecha)}
+            ${fil('Hasta', f.hasta_fecha)}
+            ${fil('Órdenes afectadas', (f.ordenes_afectadas || []).length)}
+            ${fil('Valor suspendido', '$ ' + Math.round(f.total_retenido || 0).toLocaleString('es-CO'))}
+            ${fil('Motivo', `<em>${f.motivo}</em>`)}
+            ${fil('Solicitado por', f.solicitado_por)}
+            ${fil('Comentario', f.comentario_autorizacion)}
+          </table>
+          ${evento === 'solicitada' ? `
+          <p style="font-size:13px;color:#A35C00;background:#FDF1E3;border-left:4px solid #E8A020;padding:10px 14px;margin-top:16px;">
+            Las órdenes quedaron <strong>retenidas</strong>: no se pueden facturar mientras se decide.
+            Entre al CRM → Facturación → Autorizaciones para aprobar o rechazar.
+          </p>` : ''}
+        </div>
+        <div style="background:#e8eef8;padding:12px 28px;border-radius:0 0 8px 8px;font-size:11px;color:#666;text-align:center;">
+          Este correo fue generado automáticamente por el CRM Satlock Fleet.
+        </div>
+      </div>`;
+
+    try {
+      return await enviarCorreoGmail({
+        para,
+        cc,
+        asunto: `${titulos[evento]} — ${f.consecutivo} | ${f.empresa || ''}`,
+        cuerpo,
+      });
+    } catch (e) {
+      console.error('Error notificando suspensión:', e);
+      return false;
+    }
+  },
+};
+
+/* ── Carga y contador ──────────────────────────────────────────────────── */
+async function facCargarSuspensiones() {
+  try {
+    const { data, error } = await sb.from('facturacion_suspensiones')
+      .select('*').order('solicitado_at', { ascending: false }).limit(1000);
+    if (error) throw error;
+    facSuspensiones = (data || []).map(f => ({
+      ...f,
+      ordenes_afectadas: Array.isArray(f.ordenes_afectadas)
+        ? f.ordenes_afectadas
+        : JSON.parse(f.ordenes_afectadas || '[]'),
+    }));
+  } catch (e) {
+    console.error('Error cargando suspensiones:', e);
+    facSuspensiones = [];
+  }
+  facActualizarBadgeAutorizaciones();
+  return facSuspensiones;
+}
+
+function facActualizarBadgeAutorizaciones() {
+  const badge = document.getElementById('pfac-badge-autoriz');
+  if (!badge) return;
+  const n = facSuspensiones.filter(f => f.estado === 'Pendiente').length;
+  badge.textContent   = n;
+  badge.style.display = n > 0 ? 'inline-block' : 'none';
+}
+
+/* ── Modal de solicitud ────────────────────────────────────────────────── */
+async function facAbrirModalSuspension(consecutivo) {
+  if (!facPuedeSuspender()) {
+    showAlert('danger', 'Su perfil no puede solicitar pausas ni cancelaciones de facturación.');
+    return;
+  }
+
+  let sol = solicitudes.find(x => x.consecutivo === consecutivo);
+  if (!sol) {
+    const { data } = await sb.from('solicitudes_facturacion')
+      .select('consecutivo, empresa, nit, estado').eq('consecutivo', consecutivo).maybeSingle();
+    sol = data;
+  }
+  if (!sol) { showAlert('danger', `No se encontró la solicitud ${consecutivo}.`); return; }
+
+  if (facSuspensiones.length === 0) await facCargarSuspensiones();
+  const enCurso = facSuspensiones.find(f => f.consecutivo === consecutivo && f.estado === 'Pendiente');
+  if (enCurso) {
+    showAlert('danger', `La solicitud ${consecutivo} ya tiene una ${enCurso.tipo === 'Pausa' ? 'pausa' : 'cancelación'} esperando autorización.`);
+    return;
+  }
+
+  document.getElementById('fac-modal-susp')?.remove();
+
+  const hoy = pfacFechaLocal();
+  const wrap = document.createElement('div');
+  wrap.id = 'fac-modal-susp';
+  wrap.style.cssText = 'position:fixed;inset:0;background:rgba(14,26,51,.55);z-index:4000;display:flex;align-items:center;justify-content:center;padding:20px;font-family:inherit;';
+  wrap.innerHTML = `
+    <div style="background:white;border-radius:14px;max-width:560px;width:100%;max-height:92vh;overflow:auto;box-shadow:0 20px 60px rgba(0,0,0,.3);">
+      <div style="background:#19428C;padding:18px 24px;border-radius:14px 14px 0 0;">
+        <div style="color:white;font-size:16px;font-weight:700;">Pausar o cancelar facturación</div>
+        <div style="color:rgba(255,255,255,.75);font-size:12px;margin-top:3px;">
+          ${sol.consecutivo} · ${sol.empresa} · NIT ${sol.nit}
+        </div>
+      </div>
+
+      <div style="padding:22px 24px;">
+        <div style="font-size:11px;font-weight:700;color:#19428C;text-transform:uppercase;letter-spacing:.05em;margin-bottom:8px;">Tipo</div>
+        <div style="display:flex;gap:10px;margin-bottom:18px;">
+          <label style="flex:1;border:2px solid #C9B9F0;background:#EFEAFB;border-radius:9px;padding:11px 13px;cursor:pointer;display:block;" id="fac-susp-lbl-Pausa">
+            <input type="radio" name="fac-susp-tipo" value="Pausa" checked onchange="facSuspTipoCambio()" style="margin-right:7px;">
+            <strong style="font-size:13px;color:#53409B;">Pausa</strong>
+            <div style="font-size:11px;color:#6B7A99;margin-top:3px;">Temporal. Se puede reactivar.</div>
+          </label>
+          <label style="flex:1;border:2px solid #DDE3EE;border-radius:9px;padding:11px 13px;cursor:pointer;display:block;" id="fac-susp-lbl-Cancelacion">
+            <input type="radio" name="fac-susp-tipo" value="Cancelacion" onchange="facSuspTipoCambio()" style="margin-right:7px;">
+            <strong style="font-size:13px;color:#A32D2D;">Cancelación</strong>
+            <div style="font-size:11px;color:#6B7A99;margin-top:3px;">Definitiva. El cliente se va.</div>
+          </label>
+        </div>
+
+        <div style="display:flex;gap:12px;margin-bottom:16px;">
+          <div style="flex:1;">
+            <label style="font-size:11px;font-weight:700;color:#19428C;text-transform:uppercase;letter-spacing:.05em;display:block;margin-bottom:5px;">Aplica desde</label>
+            <input type="date" id="fac-susp-desde" value="${hoy}" onchange="facSuspPreview()"
+              style="width:100%;padding:9px 11px;border:1px solid #DDE3EE;border-radius:8px;font-size:13px;font-family:inherit;box-sizing:border-box;">
+          </div>
+          <div style="flex:1;" id="fac-susp-hasta-wrap">
+            <label style="font-size:11px;font-weight:700;color:#19428C;text-transform:uppercase;letter-spacing:.05em;display:block;margin-bottom:5px;">Hasta (opcional)</label>
+            <input type="date" id="fac-susp-hasta" onchange="facSuspPreview()"
+              style="width:100%;padding:9px 11px;border:1px solid #DDE3EE;border-radius:8px;font-size:13px;font-family:inherit;box-sizing:border-box;">
+          </div>
+        </div>
+
+        <label style="font-size:11px;font-weight:700;color:#19428C;text-transform:uppercase;letter-spacing:.05em;display:block;margin-bottom:5px;">Motivo (obligatorio)</label>
+        <textarea id="fac-susp-motivo" rows="3" placeholder="Ej.: Unificación de facturación con las solicitudes 000xxx y 000yyy · Cliente canceló el servicio · Suspensión por mora"
+          style="width:100%;padding:10px 12px;border:1px solid #DDE3EE;border-radius:8px;font-size:13px;font-family:inherit;box-sizing:border-box;resize:vertical;"></textarea>
+
+        <div id="fac-susp-preview" style="margin-top:14px;font-size:12px;color:#6B7A99;background:#F4F6FA;border-radius:8px;padding:11px 14px;">
+          Calculando alcance...
+        </div>
+
+        <div style="margin-top:14px;font-size:11px;color:#6B7A99;background:#FDF1E3;border-left:3px solid #E8A020;padding:9px 12px;border-radius:0 6px 6px 0;">
+          Las órdenes quedan <strong>retenidas</strong> de inmediato — nadie las puede facturar — y
+          ${FAC_AUTORIZADORES[0]} debe autorizar. Las facturas ya emitidas no se tocan.
+        </div>
+      </div>
+
+      <div style="padding:14px 24px 20px;display:flex;gap:9px;justify-content:flex-end;border-top:1px solid #EEF1F7;">
+        <button onclick="document.getElementById('fac-modal-susp').remove()"
+          style="font-family:inherit;font-size:13px;font-weight:500;padding:9px 18px;background:white;color:#6B7A99;border:1px solid #DDE3EE;border-radius:8px;cursor:pointer;">
+          Cancelar
+        </button>
+        <button id="fac-susp-enviar" onclick="facEnviarSuspension('${sol.consecutivo}')"
+          style="font-family:inherit;font-size:13px;font-weight:600;padding:9px 20px;background:#19428C;color:white;border:none;border-radius:8px;cursor:pointer;">
+          Solicitar autorización
+        </button>
+      </div>
+    </div>`;
+
+  wrap.addEventListener('click', e => { if (e.target === wrap) wrap.remove(); });
+  document.body.appendChild(wrap);
+  window._facSuspConsecutivo = sol.consecutivo;
+  window._facSuspSol = sol;
+  facSuspPreview();
+}
+
+function facSuspTipo() {
+  return document.querySelector('input[name="fac-susp-tipo"]:checked')?.value || 'Pausa';
+}
+
+function facSuspTipoCambio() {
+  const tipo = facSuspTipo();
+  ['Pausa','Cancelacion'].forEach(t => {
+    const el = document.getElementById('fac-susp-lbl-' + t);
+    if (!el) return;
+    const activo = t === tipo;
+    el.style.borderColor = activo ? (t === 'Pausa' ? '#C9B9F0' : '#F5BABA') : '#DDE3EE';
+    el.style.background  = activo ? (t === 'Pausa' ? '#EFEAFB' : '#FCEBEB') : 'white';
+  });
+  // Una cancelación no tiene fecha de fin: es definitiva.
+  const wrap = document.getElementById('fac-susp-hasta-wrap');
+  if (wrap) wrap.style.display = tipo === 'Pausa' ? 'block' : 'none';
+  facSuspPreview();
+}
+
+async function facSuspPreview() {
+  const el = document.getElementById('fac-susp-preview');
+  if (!el) return;
+  const consec = window._facSuspConsecutivo;
+  const desde  = document.getElementById('fac-susp-desde')?.value;
+  const hasta  = document.getElementById('fac-susp-hasta')?.value;
+  const tipo   = facSuspTipo();
+  if (!desde) { el.textContent = 'Indique la fecha desde la cual aplica.'; return; }
+
+  el.textContent = 'Calculando alcance...';
+  try {
+    const ords  = await SuspensionesService.ordenesAlcanzadas(consec, desde, tipo === 'Pausa' ? hasta : null);
+    const total = SuspensionesService._total(ords);
+    if (ords.length === 0) {
+      el.innerHTML = `<span style="color:#A32D2D;font-weight:600;">No hay órdenes pendientes en ese rango.</span>
+        Puede que ya estén facturadas, omitidas o suspendidas.`;
+      return;
+    }
+    const prim = ords[0].fecha_factura;
+    const ult  = ords[ords.length - 1].fecha_factura;
+    el.innerHTML = `
+      <strong style="color:#19428C;">${ords.length} orden(es)</strong> por
+      <strong style="color:#19428C;">$ ${Math.round(total).toLocaleString('es-CO')}</strong>,
+      de ${prim} a ${ult}.`;
+  } catch (e) {
+    el.innerHTML = `<span style="color:#A32D2D;">Error calculando el alcance: ${e.message}</span>`;
+  }
+}
+
+async function facEnviarSuspension(consecutivo) {
+  const btn    = document.getElementById('fac-susp-enviar');
+  const tipo   = facSuspTipo();
+  const desde  = document.getElementById('fac-susp-desde')?.value;
+  const hasta  = document.getElementById('fac-susp-hasta')?.value;
+  const motivo = document.getElementById('fac-susp-motivo')?.value.trim();
+
+  if (!desde)            { showAlert('danger', 'Indique desde qué fecha aplica.'); return; }
+  if (!motivo || motivo.length < 5) { showAlert('danger', 'El motivo es obligatorio: queda en la bitácora.'); return; }
+
+  if (btn) { btn.disabled = true; btn.style.opacity = '.6'; btn.textContent = 'Enviando...'; }
+  const sol = window._facSuspSol || {};
+  const r = await SuspensionesService.crear({
+    consecutivo,
+    empresa: sol.empresa, nit: sol.nit,
+    tipo, motivo, desde, hasta,
+  });
+
+  if (!r.ok) {
+    if (btn) { btn.disabled = false; btn.style.opacity = '1'; btn.textContent = 'Solicitar autorización'; }
+    showAlert('danger', r.motivo);
+    return;
+  }
+
+  document.getElementById('fac-modal-susp')?.remove();
+  showAlert('success',
+    `${tipo === 'Pausa' ? 'Pausa' : 'Cancelación'} solicitada para ${consecutivo}. ` +
+    `${r.cantidad} orden(es) retenidas por $ ${Math.round(r.total).toLocaleString('es-CO')}. ` +
+    `Esperando autorización de ${FAC_AUTORIZADORES[0]}.`);
+
+  if (typeof pfac_renderOrdenesDia === 'function' && document.getElementById('pfac-cal-grid')) {
+    pfac_renderOrdenesDia(pfac_fechaSeleccionada);
+    pfac_renderCalendario();
+    pfac_actualizarMetricas();
+  }
+  if (typeof renderHistorial === 'function' && document.getElementById('historialBody')) renderHistorial();
+}
+
+/* ── Bandeja de autorizaciones ─────────────────────────────────────────── */
+async function facRenderAutorizaciones() {
+  const panel = document.getElementById('pfac-ppanel-autorizaciones');
+  if (!panel) return;
+  panel.innerHTML = '<div class="loading" style="padding:30px;text-align:center;color:#9AAABF;">Cargando autorizaciones...</div>';
+
+  await facCargarSuspensiones();
+
+  const pendientes = facSuspensiones.filter(f => f.estado === 'Pendiente');
+  const historial  = facSuspensiones.filter(f => f.estado !== 'Pendiente');
+  const puede      = facPuedeAutorizar();
+
+  const fmt  = v => '$ ' + Math.round(v || 0).toLocaleString('es-CO');
+  const fech = v => v ? String(v).slice(0,10) : '—';
+
+  const tarjeta = (f, esPendiente) => {
+    const esPausa = f.tipo === 'Pausa';
+    const col = esPausa ? '#53409B' : '#A32D2D';
+    const bg  = esPausa ? '#EFEAFB' : '#FCEBEB';
+    const bd  = esPausa ? '#C9B9F0' : '#F5BABA';
+    const estadoChip = {
+      Pendiente: ['#FDF1E3','#A35C00','#F0C48A','⏳ Esperando autorización'],
+      Aprobada:  ['#FCEBEB','#A32D2D','#F5BABA','✓ Aprobada'],
+      Rechazada: ['#E1F5EE','#1B7A4A','#9FE1CB','✕ Rechazada'],
+      Revertida: ['#E8EEF8','#19428C','#B5D4F4','↩ Reactivada'],
+    }[f.estado] || ['#F4F6FA','#6B7A99','#DDE3EE', f.estado];
+
+    return `
+      <div style="background:white;border:1px solid #DDE3EE;border-left:4px solid ${col};border-radius:10px;padding:15px 18px;margin-bottom:11px;box-shadow:0 1px 4px rgba(25,66,140,.06);">
+        <div style="display:grid;grid-template-columns:1fr auto;gap:12px;align-items:start;">
+          <div>
+            <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:5px;">
+              <span style="font-size:11px;font-weight:700;background:${bg};color:${col};border:1px solid ${bd};padding:2px 9px;border-radius:11px;">
+                ${esPausa ? 'PAUSA' : 'CANCELACIÓN'}
+              </span>
+              <span style="font-size:11px;font-weight:700;background:${estadoChip[0]};color:${estadoChip[1]};border:1px solid ${estadoChip[2]};padding:2px 9px;border-radius:11px;">
+                ${estadoChip[3]}
+              </span>
+            </div>
+            <div style="font-size:14px;font-weight:700;color:#19428C;">${f.empresa || '—'}</div>
+            <div style="font-size:11px;color:#6B7A99;margin-bottom:6px;">
+              Solicitud ${f.consecutivo} · NIT ${f.nit || '—'}
+            </div>
+            <div style="font-size:12px;color:#3d5080;line-height:1.7;">
+              <div><strong>Desde:</strong> ${fech(f.desde_fecha)}${f.hasta_fecha ? ` · <strong>Hasta:</strong> ${fech(f.hasta_fecha)}` : ''}</div>
+              <div><strong>Alcance:</strong> ${(f.ordenes_afectadas||[]).length} orden(es) · ${fmt(f.total_retenido)}</div>
+              <div><strong>Motivo:</strong> <em>${f.motivo || '—'}</em></div>
+              <div style="color:#9AAABF;font-size:11px;margin-top:3px;">
+                Pedida por ${f.solicitado_por || '—'} el ${f.solicitado_at ? new Date(f.solicitado_at).toLocaleString('es-CO') : '—'}
+                ${f.autorizado_por ? `<br>Resuelta por ${f.autorizado_por} el ${new Date(f.autorizado_at).toLocaleString('es-CO')}` : ''}
+                ${f.comentario_autorizacion ? `<br>Comentario: <em>${f.comentario_autorizacion}</em>` : ''}
+              </div>
+            </div>
+          </div>
+          <div style="text-align:right;display:flex;flex-direction:column;gap:6px;align-items:flex-end;">
+            <div style="font-size:17px;font-weight:700;color:${col};font-variant-numeric:tabular-nums;white-space:nowrap;">${fmt(f.total_retenido)}</div>
+            ${esPendiente && puede ? `
+              <button onclick="facResolverSuspension('${f.id}','aprobar')"
+                style="font-family:inherit;font-size:11px;font-weight:600;padding:6px 13px;background:#A32D2D;color:white;border:none;border-radius:7px;cursor:pointer;white-space:nowrap;">
+                ✓ Aprobar
+              </button>
+              <button onclick="facResolverSuspension('${f.id}','rechazar')"
+                style="font-family:inherit;font-size:11px;font-weight:600;padding:6px 13px;background:white;color:#1B7A4A;border:1px solid #9FE1CB;border-radius:7px;cursor:pointer;white-space:nowrap;">
+                ✕ Rechazar
+              </button>` : ''}
+            ${esPendiente && !puede ? `
+              <div style="font-size:10px;color:#A35C00;max-width:150px;text-align:right;">
+                Solo ${FAC_AUTORIZADORES[0]} puede resolverla
+              </div>` : ''}
+            ${f.estado === 'Aprobada' && puede ? `
+              <button onclick="facResolverSuspension('${f.id}','reactivar')"
+                style="font-family:inherit;font-size:11px;font-weight:600;padding:6px 13px;background:white;color:#19428C;border:1px solid #B5D4F4;border-radius:7px;cursor:pointer;white-space:nowrap;">
+                ↩ Reactivar
+              </button>` : ''}
+          </div>
+        </div>
+      </div>`;
+  };
+
+  panel.innerHTML = `
+    <div style="margin-bottom:18px;">
+      <h2 style="font-size:17px;font-weight:700;color:#19428C;margin:0;">Autorizaciones de facturación</h2>
+      <p style="font-size:12px;color:#6B7A99;margin:4px 0 0;">
+        Pausas y cancelaciones de facturación recurrente.
+        ${puede ? 'Su perfil autoriza.' : `Autoriza ${FAC_AUTORIZADORES[0]}.`}
+      </p>
+    </div>
+
+    ${pendientes.length === 0 ? `
+      <div style="background:#E1F5EE;border:1px solid #9FE1CB;border-radius:10px;padding:20px;text-align:center;margin-bottom:22px;">
+        <div style="font-weight:700;color:#1B7A4A;font-size:13px;">Sin solicitudes esperando</div>
+        <div style="font-size:12px;color:#3d7a63;margin-top:3px;">No hay pausas ni cancelaciones pendientes de autorizar.</div>
+      </div>` : `
+      <div style="font-size:11px;font-weight:700;color:#A35C00;text-transform:uppercase;letter-spacing:.06em;margin-bottom:9px;">
+        Esperando autorización (${pendientes.length})
+      </div>
+      ${pendientes.map(f => tarjeta(f, true)).join('')}`}
+
+    ${historial.length > 0 ? `
+      <div style="font-size:11px;font-weight:700;color:#6B7A99;text-transform:uppercase;letter-spacing:.06em;margin:24px 0 9px;">
+        Historial (${historial.length})
+      </div>
+      ${historial.map(f => tarjeta(f, false)).join('')}` : ''}`;
+}
+
+async function facResolverSuspension(id, accion) {
+  const f = facSuspensiones.find(x => x.id === id);
+  if (!f) return;
+
+  let comentario = '';
+  if (accion === 'aprobar') {
+    const esPausa = f.tipo === 'Pausa';
+    comentario = prompt(
+      `Va a ${esPausa ? 'PAUSAR' : 'CANCELAR'} la facturación de ${f.empresa} (${f.consecutivo}).\n` +
+      `${(f.ordenes_afectadas||[]).length} orden(es) por $ ${Math.round(f.total_retenido||0).toLocaleString('es-CO')}.\n\n` +
+      `Comentario de autorización (opcional):`, '');
+    if (comentario === null) return;
+  } else if (accion === 'rechazar') {
+    comentario = prompt(
+      `Rechazar la ${f.tipo === 'Pausa' ? 'pausa' : 'cancelación'} de ${f.consecutivo}.\n` +
+      `Las órdenes vuelven a Pendiente.\n\nMotivo del rechazo:`, '');
+    if (comentario === null) return;
+    if (!comentario.trim()) { showAlert('danger', 'Indique por qué la rechaza.'); return; }
+  } else if (accion === 'reactivar') {
+    if (!confirm(`Reactivar la facturación de ${f.empresa} (${f.consecutivo})?\n\nLas órdenes futuras vuelven a Pendiente. Los meses que ya pasaron durante la suspensión NO se reviven.`)) return;
+  }
+
+  const r = accion === 'aprobar'   ? await SuspensionesService.aprobar(id, comentario)
+          : accion === 'rechazar'  ? await SuspensionesService.rechazar(id, comentario)
+          :                          await SuspensionesService.reactivar(id);
+
+  if (!r.ok) { showAlert('danger', r.motivo); return; }
+
+  showAlert('success',
+    accion === 'aprobar'  ? `Autorizada. Las órdenes quedaron en ${r.estadoOrden}.`
+  : accion === 'rechazar' ? 'Rechazada. Las órdenes volvieron a Pendiente.'
+  :                         `Facturación reactivada: ${r.cantidad} orden(es) vuelven a Pendiente.`);
+
+  await facRenderAutorizaciones();
+  if (typeof pfac_renderOrdenesDia === 'function' && document.getElementById('pfac-cal-grid')) {
+    pfac_renderOrdenesDia(pfac_fechaSeleccionada);
+    pfac_renderCalendario();
+    pfac_actualizarMetricas();
+  }
+  if (typeof renderHistorial === 'function' && document.getElementById('historialBody')) renderHistorial();
+}
+
 function pfac_toast(type, msg) {
   const el = document.getElementById('pfac-toast');
   if (!el) return;
@@ -11011,7 +11719,7 @@ function pfac_toast(type, msg) {
    TABS DEL PORTAL
    ═══════════════════════════════════════════════════════ */
 function pfac_portalTab(tab) {
-  ['calendario','indicadores'].forEach(t => {
+  ['calendario','indicadores','autorizaciones'].forEach(t => {
     document.getElementById('pfac-ppanel-'+t).style.display = t===tab ? 'block' : 'none';
     const btn = document.getElementById('pfac-ptab-'+t);
     if (btn) {
@@ -11020,7 +11728,8 @@ function pfac_portalTab(tab) {
       btn.style.borderBottom   = t===tab ? '2px solid var(--sat-orange)' : '2px solid transparent';
     }
   });
-  if (tab === 'indicadores') pfac_renderIndicadores();
+  if (tab === 'indicadores')   pfac_renderIndicadores();
+  if (tab === 'autorizaciones') facRenderAutorizaciones();
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -11894,6 +12603,10 @@ function renderPortalFacturacion(container){
           style="padding:9px 20px;font-size:13px;font-weight:500;cursor:pointer;border:none;font-family:inherit;background:transparent;border-bottom:2px solid transparent;margin-bottom:-2px;color:var(--text-muted);transition:all .15s;">
           Indicadores
         </button>
+        <button id="pfac-ptab-autorizaciones" onclick="pfac_portalTab('autorizaciones')"
+          style="padding:9px 20px;font-size:13px;font-weight:500;cursor:pointer;border:none;font-family:inherit;background:transparent;border-bottom:2px solid transparent;margin-bottom:-2px;color:var(--text-muted);transition:all .15s;">
+          Autorizaciones <span id="pfac-badge-autoriz" style="display:none;margin-left:4px;background:#A32D2D;color:white;border-radius:9px;padding:1px 7px;font-size:10px;font-weight:700;"></span>
+        </button>
       </div>
 
       <!-- Panel: Agenda -->
@@ -11925,6 +12638,9 @@ function renderPortalFacturacion(container){
 
       <!-- Panel: Indicadores — generado dinámicamente por pfac_renderIndicadores -->
       <div id="pfac-ppanel-indicadores" style="display:none;"></div>
+
+      <!-- Panel: Autorizaciones — pausas y cancelaciones de facturación -->
+      <div id="pfac-ppanel-autorizaciones" style="display:none;"></div>
 
     </main>
   </div></div>`;
@@ -12015,6 +12731,9 @@ async function pfac_inicializarPortal(){
       req_ensamble:           sol.req_ensamble || false,
     };
     });
+
+    // Las suspensiones alimentan el contador de la pestaña Autorizaciones
+    await facCargarSuspensiones();
 
     // Renderizar después de tener los datos — el semáforo necesita pfac_ordenes cargado
     pfac_renderCalendario();
