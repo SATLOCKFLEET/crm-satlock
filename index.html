@@ -7165,7 +7165,19 @@ const OrdenesProgramadasService = {
     return (solicitud.detalle || []).filter(i => OrdenesProgramadasService.esComodato(i));
   },
 
-  generarOrdenes(solicitud) {
+  /* Meses que el CRM mantiene siempre sembrados hacia adelante.
+     Una recurrencia es infinita: no termina por calendario, solo porque
+     alguien la pause o la cancele. Como no se pueden guardar filas
+     infinitas, se trabaja con una VENTANA MÓVIL — se siembran 36 meses y
+     se rellenan cuando a una solicitud le quedan menos de UMBRAL.
+     Un comodato también sigue facturando pasado su plazo: el plazo deja
+     de cortar la facturación y pasa a marcar solo el fin de la
+     permanencia negociada (post_permanencia). */
+  HORIZONTE_MESES: 36,
+  UMBRAL_RELLENO_MESES: 12,
+
+  generarOrdenes(solicitud, opciones = {}) {
+    const horizonte    = opciones.horizonteMeses || this.HORIZONTE_MESES;
     const fechaPrimera = solicitud.fecha_primera_factura;
     const diaCorte     = Math.min(solicitud.dia_corte || 1, 28);
     const ipc          = solicitud.ipc_anual || 0;
@@ -7232,11 +7244,11 @@ const OrdenesProgramadasService = {
     // Cada ítem genera su propio calendario de fechas independientemente
     // clave: fecha ISO, valor: array de ítems con su número de cuota
 
-    const mapaFechas = new Map(); // fecha → [{item, cuotaNum}]
+    const mapaFechas = new Map(); // fecha → [{item, cuotaNum, postPerm}]
 
-    const _agregarFecha = (fecha, item, cuotaNum) => {
+    const _agregarFecha = (fecha, item, cuotaNum, postPerm) => {
       if (!mapaFechas.has(fecha)) mapaFechas.set(fecha, []);
-      mapaFechas.get(fecha).push({ item, cuotaNum });
+      mapaFechas.get(fecha).push({ item, cuotaNum, postPerm: postPerm === true });
     };
 
     detalle.forEach(item => {
@@ -7246,22 +7258,28 @@ const OrdenesProgramadasService = {
       }
 
       if (item.modalidad === 'Recurrente') {
+        // Sin plazo: una recurrencia no vence. Se siembra la ventana y se
+        // rellena después; antes esto estaba clavado en 36 y en el mes 37
+        // la orden simplemente no existía.
         const intervalo = INTERVALO[item.frecuencia_recurrencia || 'Mensual'] || 1;
-        const maxCobros = Math.ceil(36 / intervalo);
+        const maxCobros = Math.ceil(horizonte / intervalo);
         for (let i = 0; i < maxCobros; i++) {
           const cuotaNum = cuotaInicial + i;
           const fecha    = _addMesesCorte(i * intervalo);
-          _agregarFecha(fecha, item, cuotaNum);
+          _agregarFecha(fecha, item, cuotaNum, false);
         }
       }
 
       if (item.modalidad === 'Comodato') {
-        const plazo     = item.plazo_comodato || 12;
-        const restantes = plazo - (cuotaInicial - 1);
-        for (let i = 0; i < restantes; i++) {
+        // El plazo YA NO corta la facturación: es una cláusula de
+        // permanencia. Cumplida, se sigue facturando al 100% y la cuota
+        // queda marcada para que comercial sepa que el cliente puede
+        // irse o que toca activar renovación tecnológica.
+        const plazo = item.plazo_comodato || 12;
+        for (let i = 0; i < horizonte; i++) {
           const cuotaNum = cuotaInicial + i;
           const fecha    = _addMesesCorte(i);
-          _agregarFecha(fecha, item, cuotaNum);
+          _agregarFecha(fecha, item, cuotaNum, cuotaNum > plazo);
         }
       }
     });
@@ -7269,13 +7287,16 @@ const OrdenesProgramadasService = {
     // ── Construir órdenes agrupadas por fecha ─────────────────────────────────
     const fechasOrdenadas = [...mapaFechas.keys()].sort();
     const ordenes = [];
+    const plazosComodato  = detalle.filter(i => i.modalidad === 'Comodato')
+                                   .map(i => i.plazo_comodato || 12);
+    const plazoPermanencia = plazosComodato.length ? Math.max(...plazosComodato) : null;
 
     fechasOrdenadas.forEach((fecha, idx) => {
       const itemsEnFecha = mapaFechas.get(fecha);
       // cuotaNum de referencia = el menor cuotaNum de los ítems en esta fecha
       const cuotaRef = Math.min(...itemsEnFecha.map(x => x.cuotaNum));
 
-      const itemsDetalle = itemsEnFecha.map(({ item, cuotaNum }) => {
+      const itemsDetalle = itemsEnFecha.map(({ item, cuotaNum, postPerm }) => {
         const valorU = item.modalidad === 'Venta Única'
           ? item.valor_unitario
           : this._valorConIPC(item.valor_unitario, cuotaNum, ipc);
@@ -7287,8 +7308,17 @@ const OrdenesProgramadasService = {
           cantidad:    item.cantidad,
           valor_unitario: valorU,
           subtotal:    valorU * item.cantidad,
+          // Cuota real del contrato (cuenta desde cuota_inicial), no el
+          // índice de la fecha, y si ya pasó la permanencia
+          cuota_contrato:   cuotaNum,
+          plazo_comodato:   item.plazo_comodato || null,
+          post_permanencia: postPerm === true,
         };
       });
+
+      // La orden queda marcada si CUALQUIER ítem de esa fecha ya cumplió
+      // su permanencia.
+      const postPermOrden = itemsEnFecha.some(x => x.postPerm === true);
 
       const totalFecha     = itemsDetalle.reduce((a, i) => a + i.subtotal, 0);
       const tieneRec       = itemsEnFecha.some(x => x.item.modalidad === 'Recurrente');
@@ -7309,13 +7339,17 @@ const OrdenesProgramadasService = {
         modalidad:              modalidadOrden,
         frecuencia_recurrencia: null,
         cuota_num:              idx + 1,
-        cuotas_total:           fechasOrdenadas.length,
+        // Antes era el tamaño de la ventana, que ahora no significa nada:
+        // una recurrencia no tiene total de cuotas. En comodato se deja el
+        // plazo de permanencia, que sí es un número real del contrato.
+        cuotas_total:           tieneCom && !tieneRec ? plazoPermanencia : null,
         fecha_factura:          fecha,
         cantidad:               1,
         valor_unitario:         totalFecha,
         total:                  totalFecha,
         ipc_aplicado:           idx > 0 ? ipc : 0,
         estado:                 'Pendiente',
+        post_permanencia:       postPermOrden,
         items_detalle:          JSON.stringify(itemsDetalle),
       });
     });
@@ -8009,6 +8043,7 @@ async function guardarSolicitud() {
           estado:                 'Pendiente',
           items_detalle:          o.items_detalle || null,
           moneda:                 solicitud.moneda,
+          post_permanencia:       o.post_permanencia === true,
           // 'total' es GENERATED ALWAYS AS en Supabase — NO incluir
         }));
         const { error: insOrdErr } = await sb.from('ordenes_programadas').insert(filasOrd);
@@ -8338,6 +8373,7 @@ async function confirmarEnvio() {
         estado:                 'Pendiente',
         items_detalle:          o.items_detalle || null,
         moneda:                 solicitud.moneda,
+        post_permanencia:       o.post_permanencia === true,
         // 'total' es GENERATED ALWAYS AS en Supabase — NO incluir en el insert
       }));
 
@@ -10494,6 +10530,9 @@ function pfac_renderOrdenesDia(iso) {
 
     // Estado y acciones
     const estadoBadge = pfacBadgeEstado(o);
+    const permBadge = o.post_permanencia
+      ? `<span title="El comodato ya cumplió su cláusula de permanencia. Se factura al 100%, pero el cliente puede cancelar: evaluar renovación tecnológica." style="font-size:11px;font-weight:700;background:#FFF0F6;color:#9B2C6F;padding:3px 10px;border-radius:12px;border:1px solid #F0B6D5;">🏁 Fuera de permanencia</span>`
+      : '';
     let acciones = '';
     if (o.estado === 'Pendiente') {
       acciones = `
@@ -10526,7 +10565,7 @@ function pfac_renderOrdenesDia(iso) {
             ${obsHTML}
             ${reqsHTML}
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0;">
-              ${tagCuota}${tagMod}${tagIPC}${estadoBadge}
+              ${tagCuota}${tagMod}${tagIPC}${estadoBadge}${permBadge}
             </div>
             ${tablaDetalle}
             <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
@@ -10647,7 +10686,7 @@ function pfac_buscarOrdenes(query) {
               <div style="font-size:14px;font-weight:700;color:#19428C;margin-bottom:1px;">${o.empresa}</div>
               <div style="font-size:11px;color:#6B7A99;margin-bottom:6px;">NIT ${o.nit} · Orden ${o.solicitud_id} · ${o.ejecutivo}</div>
               ${obsHTML}
-              <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">${tagCuota}${tagMod}${estadoBadge}</div>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">${tagCuota}${tagMod}${estadoBadge}${o.post_permanencia ? `<span style="font-size:11px;font-weight:700;background:#FFF0F6;color:#9B2C6F;padding:3px 10px;border-radius:12px;border:1px solid #F0B6D5;">🏁 Fuera de permanencia</span>` : ''}</div>
               <div style="margin-top:8px;display:flex;gap:6px;">
                 <button class="pfac-btn-sm pfac-btn-deshacer" onclick="pfac_seleccionarFecha('${fecha}');document.getElementById('pfac-search-ordenes').value='';pfac_limpiarBusqueda();"
                   style="font-size:11px;">Ver en agenda</button>
@@ -11705,6 +11744,413 @@ async function facResolverSuspension(id, accion) {
   if (typeof renderHistorial === 'function' && document.getElementById('historialBody')) renderHistorial();
 }
 
+/* ═══════════════════════════════════════════════════════════════════════
+   VIGENCIA — ventana de órdenes y permanencia cumplida
+   ───────────────────────────────────────────────────────────────────────
+   Dos cosas distintas que viven juntas porque se miran en el mismo sitio:
+
+   1. VENTANA. Una recurrencia no vence; el CRM solo puede guardar una
+      ventana de meses sembrados. Cuando a una solicitud activa le quedan
+      menos de UMBRAL_RELLENO_MESES de órdenes, hay que volver a sembrar
+      o el mes siguiente simplemente no aparecerá en la agenda.
+
+   2. PERMANENCIA. El plazo 12/24/36 de un comodato es una cláusula de
+      permanencia, no una fecha de vencimiento del servicio. Cumplido, se
+      sigue facturando al 100%, pero el cliente ya puede irse: es el
+      momento de activar renovación tecnológica.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+let facVigencia = { porAgotarse: [], fueraPermanencia: [], permanencia90: [], revisadas: 0 };
+
+function facMesesEntre(isoA, isoB) {
+  if (!isoA || !isoB) return 0;
+  const [aY, aM] = String(isoA).slice(0,10).split('-').map(Number);
+  const [bY, bM] = String(isoB).slice(0,10).split('-').map(Number);
+  return (bY - aY) * 12 + (bM - aM);
+}
+
+function facSumarMeses(iso, meses) {
+  const [y, m, d] = String(iso).slice(0,10).split('-').map(Number);
+  const base = new Date(y, (m - 1) + meses, 1);
+  const dia  = Math.min(d, 28);
+  return `${base.getFullYear()}-${String(base.getMonth()+1).padStart(2,'0')}-${String(dia).padStart(2,'0')}`;
+}
+
+/* Trae todas las solicitudes ya enviadas con su detalle, por páginas.
+   Sin .range() PostgREST corta en 1000 y el análisis daría un falso
+   "todo al día" sobre las solicitudes más antiguas. */
+async function facCargarSolicitudesConDetalle() {
+  const PAGE = 200;
+  let desde = 0, todo = [];
+  while (true) {
+    const { data, error } = await sb
+      .from('solicitudes_facturacion')
+      .select(`
+        consecutivo, empresa, nit, estado, ejecutivo_comercial, moneda,
+        fecha_primera_factura, dia_corte, cuota_inicial, ipc_anual, observaciones,
+        solicitudes_facturacion_detalle (
+          item, descripcion, modalidad, frecuencia_recurrencia,
+          plazo_comodato, cantidad, valor_unitario
+        )
+      `)
+      .neq('estado', 'Pendiente')
+      .order('consecutivo', { ascending: true })
+      .range(desde, desde + PAGE - 1);
+    if (error) throw error;
+    const lote = data || [];
+    todo = todo.concat(lote);
+    if (lote.length < PAGE) break;
+    desde += PAGE;
+    if (desde > 20000) break;
+  }
+  return todo;
+}
+
+async function facAnalizarVigencia() {
+  const UMBRAL    = OrdenesProgramadasService.UMBRAL_RELLENO_MESES;
+  const hoy       = pfacFechaLocal();
+  const resultado = { porAgotarse: [], fueraPermanencia: [], permanencia90: [], revisadas: 0 };
+
+  try {
+    const solis = await facCargarSolicitudesConDetalle();
+    resultado.revisadas = solis.length;
+
+    // Última fecha sembrada por solicitud, desde las órdenes ya cargadas
+    const ultimaPorSol = {};
+    (pfac_ordenes || []).forEach(o => {
+      if (!o.fecha_factura) return;
+      if (!ultimaPorSol[o.solicitud_id] || o.fecha_factura > ultimaPorSol[o.solicitud_id]) {
+        ultimaPorSol[o.solicitud_id] = o.fecha_factura;
+      }
+    });
+
+    solis.forEach(sv => {
+      // Pausada y Cancelada no se resiembran: se apagaron a propósito.
+      if (['Pausada','Cancelada','Rechazada'].includes(sv.estado)) return;
+
+      const det       = sv.solicitudes_facturacion_detalle || [];
+      const recurr    = det.filter(d => ['Recurrente','Comodato'].includes(d.modalidad));
+      if (recurr.length === 0) return;  // Venta Única: finita por diseño
+
+      const ultima    = ultimaPorSol[sv.consecutivo] || null;
+      const restantes = ultima ? facMesesEntre(hoy, ultima) : -1;
+
+      if (restantes < UMBRAL) {
+        resultado.porAgotarse.push({
+          consecutivo: sv.consecutivo, empresa: sv.empresa, nit: sv.nit,
+          estado: sv.estado, ejecutivo: sv.ejecutivo_comercial || '—',
+          ultima: ultima || '—', restantes,
+          mensual: recurr.reduce((a,d) => a + (d.cantidad||0) * (d.valor_unitario||0), 0),
+          sol: sv,
+        });
+      }
+
+      // ── Permanencia: solo comodatos ──────────────────────────────────
+      const comodatos = det.filter(d => d.modalidad === 'Comodato');
+      if (comodatos.length === 0 || !sv.fecha_primera_factura) return;
+
+      const plazo   = Math.max(...comodatos.map(d => d.plazo_comodato || 12));
+      const ci      = sv.cuota_inicial || 1;
+      // La cuota `plazo` se factura `plazo - cuota_inicial` meses después
+      // de la primera: ahí termina la permanencia.
+      const finPerm = facSumarMeses(sv.fecha_primera_factura, Math.max(0, plazo - ci));
+      const faltan  = facMesesEntre(hoy, finPerm);
+      const fila = {
+        consecutivo: sv.consecutivo, empresa: sv.empresa, nit: sv.nit,
+        ejecutivo: sv.ejecutivo_comercial || '—', estado: sv.estado,
+        plazo, cuota_inicial: ci, fin: finPerm, faltan,
+        valor: comodatos.reduce((a,d) => a + (d.cantidad||0) * (d.valor_unitario||0), 0),
+      };
+      if (finPerm < hoy)      resultado.fueraPermanencia.push(fila);
+      else if (faltan <= 3)   resultado.permanencia90.push(fila);
+    });
+
+    resultado.porAgotarse.sort((a,b) => a.restantes - b.restantes);
+    resultado.fueraPermanencia.sort((a,b) => String(a.fin).localeCompare(String(b.fin)));
+    resultado.permanencia90.sort((a,b) => String(a.fin).localeCompare(String(b.fin)));
+  } catch (e) {
+    console.error('Error analizando vigencia:', e);
+  }
+
+  facVigencia = resultado;
+  const badge = document.getElementById('pfac-badge-vigencia');
+  if (badge) {
+    badge.textContent   = resultado.porAgotarse.length;
+    badge.style.display = resultado.porAgotarse.length > 0 ? 'inline-block' : 'none';
+  }
+  return resultado;
+}
+
+/* ── Regularizar: sembrar los meses que faltan ──────────────────────────
+   Se regenera el calendario COMPLETO de la solicitud con un horizonte
+   más largo y se insertan solo las fechas que todavía no existen. Es
+   idempotente: lo ya facturado, omitido, pausado o anulado no se toca,
+   porque esas fechas ya están y se descartan. */
+async function facRegularizarSolicitud(consecutivo, silencioso) {
+  const item = facVigencia.porAgotarse.find(x => x.consecutivo === consecutivo);
+  if (!item) return { ok:false, motivo:'no está en la lista' };
+  const sv = item.sol;
+
+  try {
+    const { data: previas, error: errPrev } = await sb
+      .from('ordenes_programadas')
+      .select('id, fecha_factura')
+      .eq('solicitud_id', consecutivo);
+    if (errPrev) throw errPrev;
+
+    const fechasExistentes = new Set((previas || []).map(o => String(o.fecha_factura).slice(0,10)));
+    const idsExistentes    = new Set((previas || []).map(o => o.id));
+
+    // Horizonte medido desde la PRIMERA factura, no desde hoy: el
+    // calendario tiene que reproducir el histórico para que los índices
+    // y el IPC por cuota caigan donde siempre estuvieron.
+    const hoy        = pfacFechaLocal();
+    const corridos   = Math.max(0, facMesesEntre(sv.fecha_primera_factura, hoy));
+    const horizonte  = corridos + OrdenesProgramadasService.HORIZONTE_MESES + 1;
+
+    const solicitud = {
+      consecutivo:           sv.consecutivo,
+      empresa:               sv.empresa,
+      nit:                   sv.nit,
+      ejecutivo:             sv.ejecutivo_comercial || '',
+      ejecutivo_comercial:   sv.ejecutivo_comercial || '',
+      fecha_primera_factura: sv.fecha_primera_factura,
+      dia_corte:             sv.dia_corte,
+      cuota_inicial:         sv.cuota_inicial || 1,
+      ipc_anual:             sv.ipc_anual || 0,
+      moneda:                sv.moneda || 'COP',
+      detalle:               sv.solicitudes_facturacion_detalle || [],
+    };
+
+    const todas  = OrdenesProgramadasService.generarOrdenes(solicitud, { horizonteMeses: horizonte });
+    const nuevas = todas.filter(o => !fechasExistentes.has(String(o.fecha_factura).slice(0,10)));
+
+    if (nuevas.length === 0) return { ok:true, insertadas:0 };
+
+    const filas = nuevas.map(o => {
+      // Si un id ya existe (el calendario viejo se generó distinto), se
+      // desplaza en vez de reventar el insert por clave duplicada.
+      let id = o.id, k = 1;
+      while (idsExistentes.has(id)) { id = `${o.id}-R${k++}`; }
+      idsExistentes.add(id);
+      return {
+        id,
+        solicitud_id:           o.solicitud_id,
+        empresa:                o.empresa,
+        nit:                    o.nit,
+        ejecutivo:              o.ejecutivo,
+        item:                   o.item,
+        descripcion:            o.descripcion,
+        modalidad:              o.modalidad,
+        frecuencia_recurrencia: o.frecuencia_recurrencia || null,
+        cuota_num:              o.cuota_num,
+        cuotas_total:           o.cuotas_total || null,
+        fecha_factura:          String(o.fecha_factura).slice(0,10),
+        cantidad:               o.cantidad,
+        valor_unitario:         o.valor_unitario,
+        ipc_aplicado:           o.ipc_aplicado || 0,
+        estado:                 'Pendiente',
+        post_permanencia:       o.post_permanencia === true,
+        items_detalle:          o.items_detalle || null,
+        moneda:                 solicitud.moneda,
+      };
+    });
+
+    // En lotes: un insert de varios cientos de filas puede cortarse.
+    for (let i = 0; i < filas.length; i += 200) {
+      const { error } = await sb.from('ordenes_programadas').insert(filas.slice(i, i + 200));
+      if (error) throw error;
+    }
+
+    if (!silencioso) showAlert('success', `${consecutivo}: ${filas.length} orden(es) sembradas.`);
+    return { ok:true, insertadas: filas.length };
+  } catch (e) {
+    console.error('Error regularizando', consecutivo, e);
+    if (!silencioso) showAlert('danger', `${consecutivo}: ${e.message}`);
+    return { ok:false, motivo: e.message };
+  }
+}
+
+async function facRegularizarTodas() {
+  const lista = facVigencia.porAgotarse.slice();
+  if (lista.length === 0) return;
+  if (!confirm(`Sembrar ${OrdenesProgramadasService.HORIZONTE_MESES} meses de órdenes en ${lista.length} solicitud(es)?\n\nNo se toca ninguna orden existente: solo se agregan las fechas que faltan.`)) return;
+
+  const btn  = document.getElementById('fac-btn-regularizar');
+  const prog = document.getElementById('fac-vig-progreso');
+  if (btn)  { btn.disabled = true; btn.style.opacity = '.6'; btn.style.cursor = 'default'; }
+  if (prog) prog.style.display = 'block';
+
+  let total = 0, fallidas = [];
+  for (let i = 0; i < lista.length; i++) {
+    const f = lista[i];
+    if (prog) prog.textContent = `Sembrando ${i+1} de ${lista.length} — ${f.consecutivo} ${f.empresa || ''}...`;
+    const r = await facRegularizarSolicitud(f.consecutivo, true);
+    if (r.ok) total += (r.insertadas || 0); else fallidas.push(f.consecutivo);
+  }
+
+  if (prog) {
+    prog.textContent = fallidas.length === 0
+      ? `✓ ${total} orden(es) sembradas en ${lista.length} solicitud(es).`
+      : `${total} sembradas. Fallaron: ${fallidas.join(', ')}. Revise la consola.`;
+    prog.style.color = fallidas.length === 0 ? '#1B7A4A' : '#A32D2D';
+  }
+  showAlert(fallidas.length === 0 ? 'success' : 'danger',
+    fallidas.length === 0
+      ? `${total} orden(es) de facturación sembradas.`
+      : `${total} sembradas, ${fallidas.length} solicitud(es) con error.`);
+
+  // Recargar todo para que la agenda y el calendario reflejen lo sembrado
+  await pfac_inicializarPortal();
+  pfac_portalTab('vigencia');
+}
+
+/* ── Panel ──────────────────────────────────────────────────────────── */
+async function facRenderVigencia() {
+  const panel = document.getElementById('pfac-ppanel-vigencia');
+  if (!panel) return;
+  panel.innerHTML = '<div class="loading" style="padding:30px;text-align:center;color:#9AAABF;">Revisando vigencia de las recurrencias...</div>';
+
+  const v   = await facAnalizarVigencia();
+  const fmt = n => '$ ' + Math.round(n || 0).toLocaleString('es-CO');
+
+  const tabla = (filas, cols, cuerpo) => `
+    <div style="background:white;border:1px solid #DDE3EE;border-radius:10px;overflow:auto;box-shadow:0 1px 4px rgba(25,66,140,.06);">
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr style="background:#F4F6FA;">
+          ${cols.map(c => `<th style="padding:10px 12px;text-align:${c[1]||'left'};font-size:10px;font-weight:700;color:#19428C;text-transform:uppercase;letter-spacing:.05em;white-space:nowrap;">${c[0]}</th>`).join('')}
+        </tr></thead>
+        <tbody>${filas.map(cuerpo).join('')}</tbody>
+      </table>
+    </div>`;
+
+  const secVentana = v.porAgotarse.length === 0 ? `
+    <div style="background:#E1F5EE;border:1px solid #9FE1CB;border-radius:10px;padding:20px;text-align:center;">
+      <div style="font-weight:700;color:#1B7A4A;font-size:13px;">Ventana al día</div>
+      <div style="font-size:12px;color:#3d7a63;margin-top:3px;">
+        Las ${v.revisadas} solicitudes revisadas tienen más de ${OrdenesProgramadasService.UMBRAL_RELLENO_MESES} meses de órdenes sembradas.
+      </div>
+    </div>` : `
+    <div style="background:#FCEBEB;border:1px solid #F5BABA;border-left:4px solid #A32D2D;border-radius:10px;padding:14px 18px;margin-bottom:14px;">
+      <div style="font-weight:700;color:#A32D2D;font-size:13px;margin-bottom:3px;">
+        ${v.porAgotarse.length} solicitud(es) se quedan sin órdenes
+      </div>
+      <div style="font-size:12px;color:#6B4A4A;">
+        Tienen menos de ${OrdenesProgramadasService.UMBRAL_RELLENO_MESES} meses sembrados. Cuando se acaben, el mes siguiente
+        no aparecerá en la Agenda y nadie recibirá un aviso: simplemente se dejaría de facturar.
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;">
+      <button id="fac-btn-regularizar" onclick="facRegularizarTodas()"
+        style="font-family:inherit;font-size:12px;font-weight:600;padding:9px 16px;background:#19428C;color:white;border:none;border-radius:8px;cursor:pointer;">
+        🌱 Sembrar ${OrdenesProgramadasService.HORIZONTE_MESES} meses en las ${v.porAgotarse.length}
+      </button>
+      <button onclick="facRenderVigencia()"
+        style="font-family:inherit;font-size:12px;font-weight:500;padding:9px 16px;background:white;color:#6B7A99;border:1px solid #DDE3EE;border-radius:8px;cursor:pointer;">
+        ↻ Volver a revisar
+      </button>
+    </div>
+    <div id="fac-vig-progreso" style="display:none;font-size:12px;color:#19428C;margin-bottom:12px;font-weight:600;"></div>
+
+    ${tabla(v.porAgotarse,
+      [['N° Solicitud'],['Cliente'],['NIT'],['Estado'],['Ejecutivo'],['Última orden'],['Meses restantes','center'],['Valor recurrente','right'],['Acción','center']],
+      f => `
+      <tr style="border-top:1px solid #EEF1F7;">
+        <td style="padding:9px 12px;font-weight:700;color:#19428C;white-space:nowrap;">${f.consecutivo}</td>
+        <td style="padding:9px 12px;">${f.empresa || '—'}</td>
+        <td style="padding:9px 12px;color:#6B7A99;white-space:nowrap;">${f.nit || '—'}</td>
+        <td style="padding:9px 12px;color:#6B7A99;white-space:nowrap;">${f.estado}</td>
+        <td style="padding:9px 12px;color:#6B7A99;">${f.ejecutivo}</td>
+        <td style="padding:9px 12px;color:#6B7A99;white-space:nowrap;">${f.ultima}</td>
+        <td style="padding:9px 12px;text-align:center;font-weight:700;color:${f.restantes < 3 ? '#A32D2D' : '#A35C00'};">${f.restantes < 0 ? 'agotada' : f.restantes}</td>
+        <td style="padding:9px 12px;text-align:right;white-space:nowrap;">${fmt(f.mensual)}</td>
+        <td style="padding:9px 12px;text-align:center;">
+          <button onclick="facRegularizarSolicitud('${f.consecutivo}').then(()=>facRenderVigencia())"
+            style="font-family:inherit;font-size:11px;font-weight:600;padding:5px 11px;background:#19428C;color:white;border:none;border-radius:6px;cursor:pointer;white-space:nowrap;">
+            Sembrar
+          </button>
+        </td>
+      </tr>`)}`;
+
+  const filaPerm = f => `
+    <tr style="border-top:1px solid #EEF1F7;">
+      <td style="padding:9px 12px;font-weight:700;color:#19428C;white-space:nowrap;">${f.consecutivo}</td>
+      <td style="padding:9px 12px;">${f.empresa || '—'}</td>
+      <td style="padding:9px 12px;color:#6B7A99;white-space:nowrap;">${f.nit || '—'}</td>
+      <td style="padding:9px 12px;color:#6B7A99;">${f.ejecutivo}</td>
+      <td style="padding:9px 12px;text-align:center;">${f.plazo} m.</td>
+      <td style="padding:9px 12px;text-align:center;white-space:nowrap;">${f.fin}</td>
+      <td style="padding:9px 12px;text-align:center;font-weight:700;color:${f.faltan < 0 ? '#9B2C6F' : '#A35C00'};">
+        ${f.faltan < 0 ? `cumplida hace ${Math.abs(f.faltan)} m.` : `en ${f.faltan} m.`}
+      </td>
+      <td style="padding:9px 12px;text-align:right;white-space:nowrap;">${fmt(f.valor)}</td>
+    </tr>`;
+
+  const colsPerm = [['N° Solicitud'],['Cliente'],['NIT'],['Ejecutivo'],['Permanencia','center'],['Cumple','center'],['Estado','center'],['Valor mensual','right']];
+
+  panel.innerHTML = `
+    <div style="margin-bottom:18px;">
+      <h2 style="font-size:17px;font-weight:700;color:#19428C;margin:0;">Vigencia de la facturación</h2>
+      <p style="font-size:12px;color:#6B7A99;margin:4px 0 0;">
+        Las recurrencias no vencen. Lo que sí se agota es la ventana de órdenes sembradas, y los comodatos cumplen su permanencia.
+      </p>
+    </div>
+
+    <div style="font-size:11px;font-weight:700;color:#A32D2D;text-transform:uppercase;letter-spacing:.06em;margin-bottom:9px;">
+      1 · Ventana de órdenes
+    </div>
+    ${secVentana}
+
+    <div style="font-size:11px;font-weight:700;color:#9B2C6F;text-transform:uppercase;letter-spacing:.06em;margin:26px 0 9px;">
+      2 · Comodatos fuera de permanencia (${v.fueraPermanencia.length})
+    </div>
+    ${v.fueraPermanencia.length === 0
+      ? `<div style="background:#F4F6FA;border:1px solid #DDE3EE;border-radius:10px;padding:16px;text-align:center;font-size:12px;color:#6B7A99;">Ningún comodato ha cumplido todavía su plazo de permanencia.</div>`
+      : `<div style="background:#FFF0F6;border:1px solid #F0B6D5;border-left:4px solid #9B2C6F;border-radius:10px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:#7A2456;">
+           Se siguen facturando al 100%. El cliente ya puede cancelar sin penalidad: es el momento de activar renovación tecnológica.
+         </div>
+         ${tabla(v.fueraPermanencia, colsPerm, filaPerm)}`}
+
+    <div style="font-size:11px;font-weight:700;color:#A35C00;text-transform:uppercase;letter-spacing:.06em;margin:26px 0 9px;">
+      3 · Cumplen permanencia en los próximos 90 días (${v.permanencia90.length})
+    </div>
+    ${v.permanencia90.length === 0
+      ? `<div style="background:#F4F6FA;border:1px solid #DDE3EE;border-radius:10px;padding:16px;text-align:center;font-size:12px;color:#6B7A99;">Ninguno cumple en los próximos 90 días.</div>`
+      : tabla(v.permanencia90, colsPerm, filaPerm)}
+
+    <div style="margin-top:20px;">
+      <button onclick="facExportarVigencia()"
+        style="font-family:inherit;font-size:12px;font-weight:500;padding:9px 16px;background:white;color:#19428C;border:1px solid #DDE3EE;border-radius:8px;cursor:pointer;">
+        ⬇ Exportar a Excel
+      </button>
+    </div>`;
+}
+
+function facExportarVigencia() {
+  if (typeof XLSX === 'undefined') { showAlert('danger', 'Librería de Excel no disponible.'); return; }
+  const v  = facVigencia;
+  const wb = XLSX.utils.book_new();
+
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+    ['Satlock SAS — Solicitudes que se quedan sin órdenes'],
+    ['Generado', new Date().toLocaleString('es-CO')], [],
+    ['N° Solicitud','Cliente','NIT','Estado','Ejecutivo','Última orden','Meses restantes','Valor recurrente'],
+    ...v.porAgotarse.map(f => [f.consecutivo, f.empresa, f.nit, f.estado, f.ejecutivo, f.ultima, f.restantes, f.mensual]),
+  ]), 'Ventana');
+
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+    ['Satlock SAS — Comodatos fuera de permanencia'],
+    ['Generado', new Date().toLocaleString('es-CO')], [],
+    ['N° Solicitud','Cliente','NIT','Ejecutivo','Permanencia (m.)','Cuota inicial','Cumple','Meses desde/hasta','Valor mensual'],
+    ...v.fueraPermanencia.map(f => [f.consecutivo, f.empresa, f.nit, f.ejecutivo, f.plazo, f.cuota_inicial, f.fin, f.faltan, f.valor]),
+    [], ['Cumplen en los próximos 90 días'],
+    ...v.permanencia90.map(f => [f.consecutivo, f.empresa, f.nit, f.ejecutivo, f.plazo, f.cuota_inicial, f.fin, f.faltan, f.valor]),
+  ]), 'Permanencia');
+
+  XLSX.writeFile(wb, `Vigencia_facturacion_${new Date().toISOString().slice(0,10)}.xlsx`);
+}
+
 function pfac_toast(type, msg) {
   const el = document.getElementById('pfac-toast');
   if (!el) return;
@@ -11719,7 +12165,7 @@ function pfac_toast(type, msg) {
    TABS DEL PORTAL
    ═══════════════════════════════════════════════════════ */
 function pfac_portalTab(tab) {
-  ['calendario','indicadores','autorizaciones'].forEach(t => {
+  ['calendario','indicadores','autorizaciones','vigencia'].forEach(t => {
     document.getElementById('pfac-ppanel-'+t).style.display = t===tab ? 'block' : 'none';
     const btn = document.getElementById('pfac-ptab-'+t);
     if (btn) {
@@ -11730,6 +12176,7 @@ function pfac_portalTab(tab) {
   });
   if (tab === 'indicadores')   pfac_renderIndicadores();
   if (tab === 'autorizaciones') facRenderAutorizaciones();
+  if (tab === 'vigencia')       facRenderVigencia();
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -12603,6 +13050,10 @@ function renderPortalFacturacion(container){
           style="padding:9px 20px;font-size:13px;font-weight:500;cursor:pointer;border:none;font-family:inherit;background:transparent;border-bottom:2px solid transparent;margin-bottom:-2px;color:var(--text-muted);transition:all .15s;">
           Indicadores
         </button>
+        <button id="pfac-ptab-vigencia" onclick="pfac_portalTab('vigencia')"
+          style="padding:9px 20px;font-size:13px;font-weight:500;cursor:pointer;border:none;font-family:inherit;background:transparent;border-bottom:2px solid transparent;margin-bottom:-2px;color:var(--text-muted);transition:all .15s;">
+          Vigencia <span id="pfac-badge-vigencia" style="display:none;margin-left:4px;background:#A32D2D;color:white;border-radius:9px;padding:1px 7px;font-size:10px;font-weight:700;"></span>
+        </button>
         <button id="pfac-ptab-autorizaciones" onclick="pfac_portalTab('autorizaciones')"
           style="padding:9px 20px;font-size:13px;font-weight:500;cursor:pointer;border:none;font-family:inherit;background:transparent;border-bottom:2px solid transparent;margin-bottom:-2px;color:var(--text-muted);transition:all .15s;">
           Autorizaciones <span id="pfac-badge-autoriz" style="display:none;margin-left:4px;background:#A32D2D;color:white;border-radius:9px;padding:1px 7px;font-size:10px;font-weight:700;"></span>
@@ -12641,6 +13092,9 @@ function renderPortalFacturacion(container){
 
       <!-- Panel: Autorizaciones — pausas y cancelaciones de facturación -->
       <div id="pfac-ppanel-autorizaciones" style="display:none;"></div>
+
+      <!-- Panel: Vigencia — ventana de órdenes y permanencia cumplida -->
+      <div id="pfac-ppanel-vigencia" style="display:none;"></div>
 
     </main>
   </div></div>`;
@@ -12713,6 +13167,7 @@ async function pfac_inicializarPortal(){
       valor_unitario:         parseFloat(o.valor_unitario) || 0,
       ipc_aplicado:           parseFloat(o.ipc_aplicado) || 0,
       estado:                 o.estado,
+      post_permanencia:       o.post_permanencia === true,
       num_factura:            o.num_factura || null,
       facturada_at:           o.facturada_at || null,
       facturada_por:          o.facturada_por || null,
@@ -12734,6 +13189,11 @@ async function pfac_inicializarPortal(){
 
     // Las suspensiones alimentan el contador de la pestaña Autorizaciones
     await facCargarSuspensiones();
+
+    // Detección (solo lectura) de la ventana de órdenes y la permanencia.
+    // No escribe nada: si hay que sembrar meses, lo dispara una persona
+    // desde la pestaña Vigencia.
+    await facAnalizarVigencia();
 
     // Renderizar después de tener los datos — el semáforo necesita pfac_ordenes cargado
     pfac_renderCalendario();
