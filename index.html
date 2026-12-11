@@ -15748,6 +15748,47 @@ async function supplyGuardar(enviarCorreo = true) {
           });
         }
         showAlert('danger', 'La solicitud estaba Gestionada. Se devolvió a Pendiente — Supply Chain será notificado para re-gestionar.');
+      } else if (enviarCorreo) {
+        // Edición de OSI Pendiente / En proceso con "Guardar y notificar": reenviar la OSI actualizada
+        const consEdit = solAnterior?.consecutivo || '';
+        if (!gcalToken) {
+          supplyAlertaGmailDesconectado(consEdit);
+        } else {
+          const solEditada = { ...solAnterior, ...payload, solicitudes_supply_detalle: _supplyItems.map(it => ({ ...it })) };
+          const adjAct = supplyPDFAdjunto(solEditada);
+          const itemsHtmlAct = _supplyItems.map(it => `<tr><td style="padding:4px 8px;border-bottom:1px solid #eee;">${it.item}</td><td style="padding:4px 8px;border-bottom:1px solid #eee;">${it.descripcion}</td><td style="padding:4px 8px;border-bottom:1px solid #eee;text-align:right;">${it.cantidad}</td></tr>`).join('');
+          const okAct = await enviarCorreoGmail({
+            para: supplyDestinatarios(requiereIng),
+            cc: USER.email||'',
+            asunto: `OSI ${consEdit} — ${nombreCliente} | ${caracter} | Actualizada${requiereIng ? ' | Supply Chain + Ingeniería' : ''}`,
+            cuerpo: `<div style="font-family:Arial,sans-serif;max-width:600px;">
+              <div style="background:#19428C;color:white;padding:16px 20px;border-radius:8px 8px 0 0;">
+                <h2 style="margin:0;font-size:16px;">📦 Orden de Solicitud Interna — Actualizada</h2>
+              </div>
+              <div style="padding:16px 20px;border:1px solid #ddd;border-top:none;border-radius:0 0 8px 8px;">
+                <p style="font-size:12px;color:#666;margin:0 0 10px;">${PERFIL.nombre||''} actualizó esta solicitud. Esta versión reemplaza la enviada anteriormente.</p>
+                <table style="width:100%;margin-bottom:12px;font-size:13px;">
+                  <tr><td style="color:#666;padding:3px 0;">Consecutivo</td><td style="font-weight:600;">${consEdit}</td></tr>
+                  <tr><td style="color:#666;padding:3px 0;">Cliente</td><td style="font-weight:600;">${nombreCliente}</td></tr>
+                  <tr><td style="color:#666;padding:3px 0;">Solicitante</td><td>${solAnterior?.solicitante_nombre||PERFIL.nombre||''}</td></tr>
+                  <tr><td style="color:#666;padding:3px 0;">Carácter</td><td style="font-weight:600;color:${caracter==='Urgente'?'#A32D2D':'#333'}">${caracter}</td></tr>
+                </table>
+                <table style="width:100%;border-collapse:collapse;font-size:12px;">
+                  <thead><tr style="background:#F4F6FA;"><th style="padding:6px 8px;text-align:left;">Ítem</th><th style="padding:6px 8px;text-align:left;">Descripción</th><th style="padding:6px 8px;text-align:right;">Cant.</th></tr></thead>
+                  <tbody>${itemsHtmlAct}</tbody>
+                </table>
+                ${payload.observaciones ? `<p style="font-size:12px;color:#666;margin-top:12px;"><strong>Observaciones:</strong> ${payload.observaciones}</p>` : ''}
+                ${supplyIngenieriaCorreoHTML(solEditada)}
+              </div>
+            </div>`,
+            adjuntos: adjAct ? [adjAct] : []
+          });
+          if (okAct) {
+            showAlert('success', `Solicitud ${consEdit} actualizada y notificación enviada a Supply Chain${requiereIng ? ' e Ingeniería' : ''}${adjAct ? '' : ' (sin PDF adjunto)'}.`);
+          } else {
+            showAlert('danger', `Solicitud ${consEdit} actualizada, pero el correo no se pudo enviar. Use "Notificar a Supply Chain" desde Ver para reintentar.`);
+          }
+        }
       } else {
         showAlert('success', 'Solicitud actualizada correctamente.');
       }
