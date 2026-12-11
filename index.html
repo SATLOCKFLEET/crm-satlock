@@ -14829,6 +14829,38 @@ let _supplySubtab    = 'solicitudes'; // 'solicitudes' | 'gestion' | 'indicadore
 let _supplyItems     = [];            // ítems del formulario activo
 let _supplyEditId    = null;          // UUID de solicitud en edición
 
+// ── Destinatarios de notificaciones Supply Chain ─────────────────────
+const SUPPLY_CORREOS_SUPPLY     = 'Johan.gomez@satlock.com, carolina.salamanca@satlock.com';
+const SUPPLY_CORREOS_INGENIERIA = 'daniel.guagueta@satlock.com, elizabeth.torres@satlock.com, juan.torres@satlock.com';
+
+// Ingeniería solo recibe la OSI cuando se respondió Sí a "¿Requiere alistamiento de ingeniería?"
+function supplyDestinatarios(requiereIng) {
+  return requiereIng === true
+    ? `${SUPPLY_CORREOS_SUPPLY}, ${SUPPLY_CORREOS_INGENIERIA}`
+    : SUPPLY_CORREOS_SUPPLY;
+}
+
+// Distintivo "🛠 Ingeniería" para listado y panel de Gestión (solo si la respuesta fue Sí)
+function supplyBadgeIngenieria(s, extraStyle = '') {
+  if (s.requiere_alistamiento_ing !== true) return '';
+  return `<span title="Requiere alistamiento de ingeniería" style="display:inline-block;font-size:10px;font-weight:700;color:#E8460A;background:#FDEEE7;border:1px solid #F6B99E;padding:2px 7px;border-radius:10px;white-space:nowrap;${extraStyle}">🛠 Ingeniería</span>`;
+}
+
+// Bloque de ingeniería para el cuerpo de los correos (vacío si la OSI no tiene respuesta)
+function supplyIngenieriaCorreoHTML(s) {
+  if (s.requiere_alistamiento_ing === true) {
+    const obsIng = (s.observaciones_ingenieria || '').replace(/</g, '&lt;').replace(/\n/g, '<br>');
+    return `<div style="margin-top:12px;padding:10px 14px;background:#FDEEE7;border-left:3px solid #E8460A;border-radius:6px;font-size:12px;color:#333;">
+      <strong style="color:#E8460A;">🛠 Requiere alistamiento de ingeniería: SÍ</strong>
+      ${obsIng ? `<p style="margin:6px 0 0;"><strong>Observaciones ingeniería:</strong> ${obsIng}</p>` : ''}
+    </div>`;
+  }
+  if (s.requiere_alistamiento_ing === false) {
+    return `<p style="font-size:12px;color:#666;margin-top:12px;"><strong>Requiere alistamiento de ingeniería:</strong> No</p>`;
+  }
+  return '';
+}
+
 // ── Catálogo de productos (reutiliza ProductosService del CRM) ───────
 function supplyGetInventario() {
   return typeof ProductosService !== 'undefined' ? ProductosService.getAll() : [];
@@ -14996,7 +15028,7 @@ function supplyListaHTML(lista, estadoBadge, diasDesde) {
               <td style="padding:9px 14px;color:#6B7A99;">${s.nit||'—'}</td>
               <td style="padding:9px 14px;color:#6B7A99;">${s.solicitante_nombre||'—'}</td>
               <td style="padding:9px 14px;text-align:right;">${(s.solicitudes_supply_detalle||[]).length}</td>
-              <td style="padding:9px 14px;">${caracterBadge}</td>
+              <td style="padding:9px 14px;"><div style="display:flex;flex-direction:column;gap:3px;align-items:flex-start;">${caracterBadge}${supplyBadgeIngenieria(s)}</div></td>
               <td style="padding:9px 14px;">${estadoBadge(s.estado)}</td>
               <td style="padding:9px 14px;">${guiaBadge}</td>
               <td style="padding:9px 14px;white-space:nowrap;display:flex;gap:4px;flex-wrap:wrap;">
@@ -15071,6 +15103,7 @@ function supplyRenderGestion() {
           <span style="font-weight:700;color:#19428C;">${s.consecutivo}</span>
           <span style="color:#9AAABF;margin-left:8px;">${s.fecha}</span>
           ${s.caracter==='Urgente'?'<span style="font-size:10px;font-weight:700;color:#A32D2D;background:#FCEBEB;padding:2px 7px;border-radius:10px;margin-left:6px;">⚡ Urgente</span>':''}
+          ${supplyBadgeIngenieria(s, 'margin-left:6px;')}
         </div>
         <div style="display:flex;gap:4px;align-items:center;">
           ${diasBadge(s.created_at)}
@@ -15121,6 +15154,7 @@ function supplyRenderGestion() {
                 <div>
                   <span style="font-weight:700;color:#19428C;">${s.consecutivo}</span>
                   <span style="color:#9AAABF;margin-left:8px;">${s.fecha}</span>
+                  ${supplyBadgeIngenieria(s, 'margin-left:6px;')}
                   <div style="font-weight:500;margin-top:2px;">${s.nombre_cliente||'—'}</div>
                   <div style="color:#9AAABF;font-size:11px;">Gestionada por ${s.gestionada_por||'—'} · ${s.gestionada_at ? new Date(s.gestionada_at).toLocaleDateString('es-CO') : '—'}</div>
                 </div>
@@ -15324,6 +15358,9 @@ function supplyVerDetalle(id) {
 
         ${s.observaciones ? `<div style="background:#FDF6E3;border-radius:8px;padding:10px 14px;font-size:12px;margin-bottom:12px;border-left:3px solid #E8A020;"><strong>Observaciones:</strong> ${s.observaciones}</div>` : ''}
 
+        ${s.requiere_alistamiento_ing === true ? `<div style="background:#FDEEE7;border-radius:8px;padding:10px 14px;font-size:12px;margin-bottom:12px;border-left:3px solid #E8460A;"><strong style="color:#E8460A;">🛠 Requiere alistamiento de ingeniería: Sí</strong>${s.observaciones_ingenieria ? `<div style="margin-top:4px;"><strong>Observaciones ingeniería:</strong> ${s.observaciones_ingenieria}</div>` : ''}</div>`
+          : s.requiere_alistamiento_ing === false ? `<div style="font-size:12px;margin-bottom:12px;color:#6B7A99;"><strong>Requiere alistamiento de ingeniería:</strong> No</div>` : ''}
+
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#9AAABF;margin-bottom:8px;">Equipos solicitados</div>
         <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:16px;">
           <thead><tr style="background:#F4F6FA;">
@@ -15501,15 +15538,35 @@ function supplyAbrirFormulario(editId = null) {
           <label style="font-size:11px;font-weight:700;color:#19428C;display:block;margin-bottom:4px;">Observaciones</label>
           <textarea id="sf-obs" class="ftxt" style="width:100%;min-height:70px;font-size:13px;resize:vertical;">${s?.observaciones||''}</textarea>
         </div>
+
+        <!-- Alistamiento de ingeniería (obligatorio) -->
+        <div style="display:flex;gap:16px;align-items:center;margin:14px 0 8px;">
+          <span style="font-size:13px;font-weight:500;">¿Requiere alistamiento de ingeniería? <span style="color:#A32D2D">*</span></span>
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;font-size:13px;">
+            <input type="radio" name="sf-req-ing" value="si" ${s?.requiere_alistamiento_ing===true?'checked':''} onchange="supplyToggleIngenieria(true)"> Sí
+          </label>
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;font-size:13px;">
+            <input type="radio" name="sf-req-ing" value="no" ${s?.requiere_alistamiento_ing===false?'checked':''} onchange="supplyToggleIngenieria(false)"> No
+          </label>
+        </div>
+        <div id="sf-obs-ing-wrap" style="${s?.requiere_alistamiento_ing===true?'':'display:none;'}margin-bottom:8px;">
+          <label style="font-size:11px;font-weight:700;color:#19428C;display:block;margin-bottom:4px;">Observaciones ingeniería <span style="color:#A32D2D">*</span></label>
+          <textarea id="sf-obs-ing" class="ftxt" style="width:100%;min-height:70px;font-size:13px;resize:vertical;">${(s?.observaciones_ingenieria||'').replace(/</g,'&lt;')}</textarea>
+        </div>
+        <div id="sf-ing-aviso" style="${(s?.requiere_alistamiento_ing===true||s?.requiere_alistamiento_ing===false)?'display:none;':''}font-size:11px;color:#A32D2D;margin-bottom:8px;">
+          Responda si requiere alistamiento de ingeniería para poder guardar.
+        </div>
       </div>
 
       <div style="padding:14px 24px;border-top:1px solid #EEF1F8;display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
         <button onclick="document.getElementById('modal-supply-form').remove()"
           style="font-family:inherit;font-size:12px;padding:8px 16px;background:#F4F6FA;color:#6B7A99;border:1px solid #DDE3EE;border-radius:7px;cursor:pointer;">Cancelar</button>
-        <button onclick="supplyGuardar(true)"
-          style="font-family:inherit;font-size:12px;padding:8px 16px;background:white;color:#19428C;border:1.5px solid #19428C;border-radius:7px;cursor:pointer;">💾 Guardar y notificar a Supply Chain</button>
-        <button onclick="supplyGuardar(false)"
-          style="font-family:inherit;font-size:12px;font-weight:600;padding:8px 20px;background:#19428C;color:white;border:none;border-radius:7px;cursor:pointer;">
+        <button id="sf-btn-guardar-notificar" onclick="supplyGuardar(true)"
+          ${(s?.requiere_alistamiento_ing===true||s?.requiere_alistamiento_ing===false)?'':'disabled'}
+          style="font-family:inherit;font-size:12px;padding:8px 16px;background:white;color:#19428C;border:1.5px solid #19428C;border-radius:7px;cursor:pointer;${(s?.requiere_alistamiento_ing===true||s?.requiere_alistamiento_ing===false)?'':'opacity:.45;cursor:not-allowed;'}">💾 Guardar y notificar a Supply Chain</button>
+        <button id="sf-btn-guardar" onclick="supplyGuardar(false)"
+          ${(s?.requiere_alistamiento_ing===true||s?.requiere_alistamiento_ing===false)?'':'disabled'}
+          style="font-family:inherit;font-size:12px;font-weight:600;padding:8px 20px;background:#19428C;color:white;border:none;border-radius:7px;cursor:pointer;${(s?.requiere_alistamiento_ing===true||s?.requiere_alistamiento_ing===false)?'':'opacity:.45;cursor:not-allowed;'}">
           ${editId ? 'Guardar cambios' : '💾 Guardar'}
         </button>
       </div>
@@ -15549,6 +15606,19 @@ function supplyToggleTransportadora(esSi) {
 function supplyToggleTerminal(esSi) {
   const ow = document.getElementById('sf-otro-envio-wrap');
   if (ow) ow.style.display = esSi ? 'none' : 'block';
+}
+function supplyToggleIngenieria(esSi) {
+  const wrap = document.getElementById('sf-obs-ing-wrap');
+  if (wrap) wrap.style.display = esSi ? 'block' : 'none';
+  const aviso = document.getElementById('sf-ing-aviso');
+  if (aviso) aviso.style.display = 'none';
+  ['sf-btn-guardar-notificar', 'sf-btn-guardar'].forEach(id => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    b.disabled = false;
+    b.style.opacity = '1';
+    b.style.cursor = 'pointer';
+  });
 }
 
 function supplyBuscarItem(q) {
@@ -15611,6 +15681,12 @@ async function supplyGuardar(enviarCorreo = true) {
   if (!nombreCliente) { alert('El nombre del cliente es obligatorio.'); return; }
   if (!_supplyItems.length) { alert('Debe agregar al menos un ítem.'); return; }
 
+  const reqIngVal = document.querySelector('input[name="sf-req-ing"]:checked')?.value;
+  if (reqIngVal !== 'si' && reqIngVal !== 'no') { alert('Debe responder si la solicitud requiere alistamiento de ingeniería.'); return; }
+  const requiereIng = reqIngVal === 'si';
+  const obsIng = requiereIng ? (document.getElementById('sf-obs-ing')?.value.trim() || '') : '';
+  if (requiereIng && !obsIng) { alert('Escriba las observaciones para ingeniería.'); return; }
+
   const requiereEnvio = document.querySelector('input[name="sf-requiere-envio"]:checked')?.value === 'si';
   const transportadora = document.querySelector('input[name="sf-transportadora"]:checked')?.value === 'si';
   const terminal = document.querySelector('input[name="sf-terminal"]:checked')?.value === 'si';
@@ -15632,6 +15708,8 @@ async function supplyGuardar(enviarCorreo = true) {
     otro_envio:           requiereEnvio && !transportadora && !terminal ? document.getElementById('sf-otro-envio')?.value.trim()||null : null,
     caracter,
     observaciones:        document.getElementById('sf-obs')?.value.trim()||null,
+    requiere_alistamiento_ing: requiereIng,
+    observaciones_ingenieria:  requiereIng ? obsIng : null,
     solicitante_nombre:   PERFIL.nombre||'',
     solicitante_cargo:    PERFIL.cargo||'',
     usuario_id:           USER.id,
@@ -15659,11 +15737,14 @@ async function supplyGuardar(enviarCorreo = true) {
       if (eraGestionada) {
         // Notificar a Supply Chain por correo si Gmail conectado
         if (typeof enviarCorreoGmail === 'function' && gcalToken) {
+          const solEditada = { ...solAnterior, ...payload, solicitudes_supply_detalle: _supplyItems.map(it => ({ ...it })) };
+          const adjEdit = supplyPDFAdjunto(solEditada);
           await enviarCorreoGmail({
-            para: 'Johan.gomez@satlock.com, carolina.salamanca@satlock.com',
+            para: supplyDestinatarios(requiereIng),
             cc: USER.email||'',
             asunto: `⚠ OSI ${solAnterior.consecutivo} fue modificada — requiere nueva gestión`,
-            cuerpo: `<div style="font-family:Arial;max-width:600px;"><div style="background:#E8A020;color:white;padding:14px 18px;border-radius:8px 8px 0 0;"><strong>⚠ Solicitud modificada después de gestionada</strong></div><div style="padding:14px 18px;border:1px solid #ddd;border-top:none;border-radius:0 0 8px 8px;font-size:13px;"><p>La OSI <strong>${solAnterior.consecutivo}</strong> — ${solAnterior.nombre_cliente||''} fue editada por ${PERFIL.nombre||''} y ha vuelto a estado <strong>Pendiente</strong>.</p><p>Por favor revise los cambios y vuelva a gestionar la orden en el módulo Supply Chain.</p></div></div>`
+            cuerpo: `<div style="font-family:Arial;max-width:600px;"><div style="background:#E8A020;color:white;padding:14px 18px;border-radius:8px 8px 0 0;"><strong>⚠ Solicitud modificada después de gestionada</strong></div><div style="padding:14px 18px;border:1px solid #ddd;border-top:none;border-radius:0 0 8px 8px;font-size:13px;"><p>La OSI <strong>${solAnterior.consecutivo}</strong> — ${solAnterior.nombre_cliente||''} fue editada por ${PERFIL.nombre||''} y ha vuelto a estado <strong>Pendiente</strong>.</p><p>Por favor revise los cambios y vuelva a gestionar la orden en el módulo Supply Chain.</p>${supplyIngenieriaCorreoHTML(solEditada)}</div></div>`,
+            adjuntos: adjEdit ? [adjEdit] : []
           });
         }
         showAlert('danger', 'La solicitud estaba Gestionada. Se devolvió a Pendiente — Supply Chain será notificado para re-gestionar.');
@@ -15689,10 +15770,12 @@ async function supplyGuardar(enviarCorreo = true) {
           supplyAlertaGmailDesconectado(consecutivo);
         } else {
           const itemsHtml = _supplyItems.map(it => `<tr><td style="padding:4px 8px;border-bottom:1px solid #eee;">${it.item}</td><td style="padding:4px 8px;border-bottom:1px solid #eee;">${it.descripcion}</td><td style="padding:4px 8px;border-bottom:1px solid #eee;text-align:right;">${it.cantidad}</td></tr>`).join('');
+          const solNueva = { ...nueva, solicitudes_supply_detalle: _supplyItems.map(it => ({ ...it })) };
+          const adjNueva = supplyPDFAdjunto(solNueva);
           await enviarCorreoGmail({
-            para: 'Johan.gomez@satlock.com, carolina.salamanca@satlock.com',
+            para: supplyDestinatarios(requiereIng),
             cc: USER.email||'',
-            asunto: `OSI ${consecutivo} — ${nombreCliente} | ${caracter} | Supply Chain`,
+            asunto: `OSI ${consecutivo} — ${nombreCliente} | ${caracter} | Supply Chain${requiereIng ? ' + Ingeniería' : ''}`,
             cuerpo: `<div style="font-family:Arial,sans-serif;max-width:600px;">
               <div style="background:#19428C;color:white;padding:16px 20px;border-radius:8px 8px 0 0;">
                 <h2 style="margin:0;font-size:16px;">📦 Nueva Orden de Solicitud Interna</h2>
@@ -15709,10 +15792,12 @@ async function supplyGuardar(enviarCorreo = true) {
                   <tbody>${itemsHtml}</tbody>
                 </table>
                 ${payload.observaciones ? `<p style="font-size:12px;color:#666;margin-top:12px;"><strong>Observaciones:</strong> ${payload.observaciones}</p>` : ''}
+                ${supplyIngenieriaCorreoHTML(solNueva)}
               </div>
-            </div>`
+            </div>`,
+            adjuntos: adjNueva ? [adjNueva] : []
           });
-          showAlert('success', `Solicitud ${consecutivo} creada y notificación enviada a Supply Chain.`);
+          showAlert('success', `Solicitud ${consecutivo} creada y notificación enviada a Supply Chain${requiereIng ? ' e Ingeniería' : ''}${adjNueva ? '' : ' (sin PDF adjunto)'}.`);
         }
       } else {
         showAlert('success', `Solicitud ${consecutivo} guardada. Recuerda enviar el notificación a Supply Chain cuando conectes Gmail.`);
@@ -15771,6 +15856,8 @@ function supplyExportarExcel(id) {
     ] : []),
     ['Carácter', s.caracter||'', '', ''],
     ['Observaciones', s.observaciones||'', '', ''],
+    ['Requiere alistamiento de ingeniería', s.requiere_alistamiento_ing===true ? 'SÍ' : s.requiere_alistamiento_ing===false ? 'NO' : 'Sin respuesta', '', ''],
+    ...(s.requiere_alistamiento_ing===true ? [['Observaciones ingeniería', s.observaciones_ingenieria||'', '', '']] : []),
     ...(s.gestionada_por ? [['', '', '', ''], ['Gestionada por', s.gestionada_por, 'Fecha gestión', s.gestionada_at ? new Date(s.gestionada_at).toLocaleString('es-CO') : '']] : []),
   ];
 
@@ -15784,11 +15871,9 @@ function supplyExportarExcel(id) {
 }
 
 // ── EXPORTAR PDF ─────────────────────────────────────────────────────
-function supplyExportarPDF(id) {
-  const s = _supplyData.find(x => x.id === id);
-  if (!s || typeof jspdf === 'undefined' && typeof window.jspdf === 'undefined') {
-    showAlert('danger', 'jsPDF no disponible'); return;
-  }
+// Genera el documento jsPDF de la OSI. Lo usan la descarga (supplyExportarPDF)
+// y el adjunto de los correos (supplyPDFAdjunto).
+function supplyGenerarPDFDoc(s) {
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ orientation:'p', unit:'mm', format:'letter' });
 
@@ -15850,9 +15935,60 @@ function supplyExportarPDF(id) {
     doc.text(lines, 14, y); y += lines.length * 5 + 4;
   }
 
+  // Alistamiento de ingeniería
+  if (s.requiere_alistamiento_ing === true || s.requiere_alistamiento_ing === false) {
+    if (y > 255) { doc.addPage(); y = 20; }
+    doc.setTextColor(232,70,10);
+    doc.setFont('helvetica','bold');
+    doc.text('Requiere alistamiento de ingeniería: ', 14, y);
+    const wIng = doc.getTextWidth('Requiere alistamiento de ingeniería: ');
+    doc.setTextColor(0,0,0);
+    doc.setFont('helvetica','normal');
+    doc.text(s.requiere_alistamiento_ing ? 'Sí' : 'No', 14 + wIng, y); y += 7;
+    if (s.requiere_alistamiento_ing && s.observaciones_ingenieria) {
+      doc.setFont('helvetica','bold'); doc.text('Observaciones ingeniería:', 14, y); y += 5;
+      doc.setFont('helvetica','normal');
+      const linesIng = doc.splitTextToSize(s.observaciones_ingenieria, 186);
+      linesIng.forEach(l => {
+        if (y > 270) { doc.addPage(); y = 20; }
+        doc.text(l, 14, y); y += 5;
+      });
+    }
+  }
+
+  return doc;
+}
+
+function supplyNombreArchivoOSI(s) {
   const fecha = s.fecha?.replace(/-/g,'') || '';
   const cliente = (s.nombre_cliente||'cliente').replace(/[^a-zA-Z0-9]/g,'_').slice(0,30);
-  doc.save(`${s.consecutivo}_${cliente}_${fecha}.pdf`);
+  return `${s.consecutivo}_${cliente}_${fecha}`;
+}
+
+function supplyExportarPDF(id) {
+  const s = _supplyData.find(x => x.id === id);
+  if (!s || typeof jspdf === 'undefined' && typeof window.jspdf === 'undefined') {
+    showAlert('danger', 'jsPDF no disponible'); return;
+  }
+  const doc = supplyGenerarPDFDoc(s);
+  doc.save(`${supplyNombreArchivoOSI(s)}.pdf`);
+}
+
+// PDF de la OSI en el formato de adjuntos de enviarCorreoGmail. Devuelve null si no se pudo generar
+// (en ese caso el correo sale igual, sin adjunto).
+function supplyPDFAdjunto(s) {
+  try {
+    if (!window.jspdf) return null;
+    const doc = supplyGenerarPDFDoc(s);
+    return {
+      nombre: `${supplyNombreArchivoOSI(s)}.pdf`,
+      tipo:   'application/pdf',
+      datos:  doc.output('datauristring').split(',')[1],
+    };
+  } catch (e) {
+    console.error('No se pudo generar el PDF de la OSI:', e);
+    return null;
+  }
 }
 
 // ── Alerta Gmail desconectado ────────────────────────────────────────
@@ -15892,10 +16028,11 @@ async function supplyEnviarCorreoDesdeVer(id) {
   }
   const det = s.solicitudes_supply_detalle || [];
   const itemsHtml = det.map(it => `<tr><td style="padding:4px 8px;border-bottom:1px solid #eee;">${it.item}</td><td style="padding:4px 8px;border-bottom:1px solid #eee;">${it.descripcion}</td><td style="padding:4px 8px;border-bottom:1px solid #eee;text-align:right;">${it.cantidad}</td></tr>`).join('');
+  const adjVer = supplyPDFAdjunto(s);
   await enviarCorreoGmail({
-    para: 'Johan.gomez@satlock.com, carolina.salamanca@satlock.com',
+    para: supplyDestinatarios(s.requiere_alistamiento_ing),
     cc: USER.email||'',
-    asunto: `OSI ${s.consecutivo} — ${s.nombre_cliente||''} | ${s.caracter||'Normal'}`,
+    asunto: `OSI ${s.consecutivo} — ${s.nombre_cliente||''} | ${s.caracter||'Normal'}${s.requiere_alistamiento_ing === true ? ' | Supply Chain + Ingeniería' : ''}`,
     cuerpo: `<div style="font-family:Arial,sans-serif;max-width:600px;">
       <div style="background:#19428C;color:white;padding:16px 20px;border-radius:8px 8px 0 0;">
         <h2 style="margin:0;font-size:16px;">📦 Orden de Solicitud Interna</h2>
@@ -15912,10 +16049,12 @@ async function supplyEnviarCorreoDesdeVer(id) {
           <tbody>${itemsHtml}</tbody>
         </table>
         ${s.observaciones ? `<p style="font-size:12px;color:#666;margin-top:12px;"><strong>Observaciones:</strong> ${s.observaciones}</p>` : ''}
+        ${supplyIngenieriaCorreoHTML(s)}
       </div>
-    </div>`
+    </div>`,
+    adjuntos: adjVer ? [adjVer] : []
   });
-  showAlert('success', `Notificación enviada a Supply Chain para la OSI ${s.consecutivo}.`);
+  showAlert('success', `Notificación enviada a Supply Chain${s.requiere_alistamiento_ing === true ? ' e Ingeniería' : ''} para la OSI ${s.consecutivo}${adjVer ? '' : ' (sin PDF adjunto)'}.`);
   document.getElementById('modal-supply-detalle')?.remove();
 }
 
